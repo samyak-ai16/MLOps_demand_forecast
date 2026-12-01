@@ -1,7 +1,45 @@
 // DemandFlow AI - Central API Client
-// Connects to Python FastAPI backend with resilient failover & cache
+// Connects to Python FastAPI backend with resilient failover & observable offline/demo state
+import { useSyncExternalStore } from "react";
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string) || "http://localhost:8000";
+export const API_BASE = (import.meta.env.VITE_API_BASE_URL as string) || "http://localhost:8000";
+
+export interface BackendStatusSnapshot {
+  isDemoMode: boolean;
+  lastError: string | null;
+}
+
+let backendStatus: BackendStatusSnapshot = {
+  isDemoMode: false,
+  lastError: null,
+};
+const statusListeners = new Set<() => void>();
+
+function updateBackendStatus(isDemoMode: boolean, lastError: string | null) {
+  if (backendStatus.isDemoMode === isDemoMode && backendStatus.lastError === lastError) {
+    return;
+  }
+  backendStatus = { isDemoMode, lastError };
+  statusListeners.forEach((listener) => listener());
+}
+
+export function getBackendStatus(): BackendStatusSnapshot {
+  return backendStatus;
+}
+
+export function subscribeBackendStatus(listener: () => void): () => void {
+  statusListeners.add(listener);
+  return () => statusListeners.delete(listener);
+}
+
+export function useBackendStatus(): BackendStatusSnapshot {
+  return useSyncExternalStore(subscribeBackendStatus, getBackendStatus, getBackendStatus);
+}
+
+export function resetBackendStatusForTest() {
+  backendStatus = { isDemoMode: false, lastError: null };
+  statusListeners.forEach((listener) => listener());
+}
 
 export interface Company {
   id: string;
@@ -143,6 +181,26 @@ export interface MonitoringOverview {
   baseline_mae: number;
 }
 
+export interface ExperimentRun {
+  run_id: string;
+  experiment_name: string;
+  model_name: string;
+  algorithm: string;
+  dataset_version: string;
+  hyperparameters: Record<string, unknown>;
+  metrics: {
+    mae: number;
+    rmse: number;
+    wape: number;
+    mape: number;
+    r2: number;
+  };
+  training_duration_sec: number;
+  created_at: string;
+  artifact_uri: string;
+  status: string;
+}
+
 export interface AlertItem {
   id: string;
   title: string;
@@ -217,7 +275,7 @@ const DEFAULT_WAREHOUSES: Warehouse[] = [
   },
 ];
 
-// Fallback fetch wrapper
+// Fallback fetch wrapper with observable backend offline/demo status
 async function apiFetch<T>(endpoint: string, options?: RequestInit, fallbackData?: T): Promise<T> {
   try {
     const res = await fetch(`${API_BASE}${endpoint}`, {
@@ -228,10 +286,23 @@ async function apiFetch<T>(endpoint: string, options?: RequestInit, fallbackData
       },
     });
     if (!res.ok) {
-      throw new Error(`API error ${res.status}: ${res.statusText}`);
+      const errorText = await res.text().catch(() => res.statusText);
+      const err = new Error(`API error ${res.status}: ${errorText || res.statusText}`);
+      if (res.status >= 500) {
+        updateBackendStatus(true, err.message);
+      }
+      throw err;
     }
-    return await res.json();
+    const data = await res.json();
+    updateBackendStatus(false, null);
+    return data;
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[DemandFlow API] Request failed for ${endpoint}:`, err);
+    // Network / CORS / 5xx errors indicate backend is unreachable or degraded
+    if (!(err instanceof Error && /^API error 4\d\d:/.test(err.message))) {
+      updateBackendStatus(true, message);
+    }
     if (fallbackData !== undefined) {
       return fallbackData;
     }
@@ -301,6 +372,9 @@ export const api = {
   rollbackModel: (modelId: string) =>
     apiFetch<RegisteredModel>(`/api/models/${modelId}/rollback`, { method: "POST" }),
 
+  // Experiments
+  getExperiments: () => apiFetch<ExperimentRun[]>("/api/experiments"),
+
   // Pipelines
   getPipelines: () => apiFetch<PipelineRun[]>("/api/pipelines"),
   runPipeline: (pipelineName?: string) =>
@@ -323,7 +397,7 @@ export const api = {
     holiday_season: boolean;
     supply_delay_days: number;
   }) =>
-    apiFetch<any>("/api/whatif", {
+    apiFetch<Record<string, unknown>>("/api/whatif", {
       method: "POST",
       body: JSON.stringify(req),
     }),

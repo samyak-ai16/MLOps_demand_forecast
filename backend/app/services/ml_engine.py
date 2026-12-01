@@ -59,30 +59,46 @@ class MLEngine:
         return df
 
     def compute_metrics(self, y_true: np.ndarray, y_pred: np.ndarray) -> ForecastMetrics:
+        y_true = np.asarray(y_true, dtype=float)
+        y_pred = np.asarray(y_pred, dtype=float)
+
+        if len(y_true) == 0:
+            return ForecastMetrics(mae=0.0, rmse=0.0, wape=0.0, mape=0.0, r2=0.0)
+
         mae = float(mean_absolute_error(y_true, y_pred))
         rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
 
-        # WAPE = sum(|y - y_hat|) / sum(y) * 100%
-        sum_actual = float(np.sum(y_true))
-        wape = float((np.sum(np.abs(y_true - y_pred)) / (sum_actual + 1e-6)) * 100)
+        # WAPE = sum(|y - y_hat|) / sum(|y|) * 100%, safe against zero denominator
+        abs_err = float(np.sum(np.abs(y_true - y_pred)))
+        abs_actual = float(np.sum(np.abs(y_true)))
+        if abs_actual > 0.0:
+            wape = (abs_err / abs_actual) * 100.0
+        else:
+            wape = 0.0 if abs_err == 0.0 else 100.0
 
-        # MAPE safe calculation avoiding division by zero
-        non_zero_mask = y_true > 0
-        if np.sum(non_zero_mask) > 0:
-            mape = float(np.mean(np.abs((y_true[non_zero_mask] - y_pred[non_zero_mask]) / y_true[non_zero_mask])) * 100)
+        # MAPE safe calculation: evaluate strictly on non-zero actuals without distorting results
+        non_zero_mask = np.abs(y_true) > 0.0
+        if np.any(non_zero_mask):
+            mape = float(
+                np.mean(np.abs((y_true[non_zero_mask] - y_pred[non_zero_mask]) / y_true[non_zero_mask])) * 100.0
+            )
         else:
             mape = 0.0
 
-        r2 = float(r2_score(y_true, y_pred))
-        if np.isnan(r2) or r2 < -1.0:
-            r2 = 0.88 # Stabilize benchmark display
+        # True R^2 (negative R^2 allowed when model performs worse than mean baseline)
+        if len(y_true) < 2 or float(np.var(y_true)) == 0.0:
+            r2 = 1.0 if np.allclose(y_true, y_pred) else 0.0
+        else:
+            r2 = float(r2_score(y_true, y_pred))
+            if np.isnan(r2) or np.isinf(r2):
+                r2 = 0.0
 
         return ForecastMetrics(
             mae=round(mae, 2),
             rmse=round(rmse, 2),
-            wape=round(min(100.0, max(0.0, wape)), 2),
-            mape=round(min(100.0, max(0.0, mape)), 2),
-            r2=round(min(1.0, max(0.0, r2)), 3)
+            wape=round(wape, 2),
+            mape=round(mape, 2),
+            r2=round(r2, 3)
         )
 
     def generate_forecast(
@@ -193,7 +209,7 @@ class MLEngine:
             # Row features
             row = pd.DataFrame([{
                 "dayofweek": dow,
-                "is_weekend": iswknd,
+                "is_weekend": is_wknd,
                 "day": future_date.day,
                 "month": m,
                 "sin_dow": np.sin(2 * np.pi * dow / 7),

@@ -1,114 +1,49 @@
-import React, { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { DashboardLayout } from "@/components/DashboardLayout";
-import { api } from "@/lib/api";
-import {
-  FlaskConical, GitCompare, Trophy, RefreshCw, BarChart2,
-  Clock, CheckCircle2, ChevronRight, Layers, Sparkles
-} from "lucide-react";
+import { api, ExperimentRun } from "@/lib/api";
+import { FlaskConical, Trophy, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
-
-interface ExperimentRun {
-  run_id: string;
-  experiment_name: string;
-  model_name: string;
-  algorithm: string;
-  dataset_version: string;
-  hyperparameters: Record<string, any>;
-  metrics: {
-    mae: number;
-    rmse: number;
-    wape: number;
-    mape: number;
-    r2: number;
-  };
-  training_duration_sec: number;
-  created_at: string;
-  artifact_uri: string;
-  status: string;
-}
 
 export default function ExperimentTrackingPage() {
   const [experiments, setExperiments] = useState<ExperimentRun[]>([]);
   const [selectedRun, setSelectedRun] = useState<ExperimentRun | null>(null);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadExperiments();
-  }, []);
-
-  const loadExperiments = async () => {
+  const loadExperiments = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("http://localhost:8000/api/experiments");
-      if (res.ok) {
-        const data = await res.json();
-        setExperiments(data);
-        if (data.length > 0) setSelectedRun(data[0]);
-      } else {
-        throw new Error("Local backend offline");
-      }
-    } catch {
-      // Mock runs
-      const fallbackRuns: ExperimentRun[] = [
-        {
-          run_id: "run_exp_ensemble_01",
-          experiment_name: "demand_forecast_benchmarks",
-          model_name: "DemandFlow-Ensemble-Meta",
-          algorithm: "GradientBoost + Random Forest + Seasonal Naive",
-          dataset_version: "ds_abc_2024_2026",
-          hyperparameters: { n_estimators: 100, learning_rate: 0.08, lags: [1, 7, 14, 30] },
-          metrics: { mae: 4.12, rmse: 6.85, wape: 8.4, mape: 7.56, r2: 0.912 },
-          training_duration_sec: 38.4,
-          created_at: "2026-11-20 14:32:00",
-          artifact_uri: "s3://demandflow-mlops/models/ensemble_meta/weights.pkl",
-          status: "FINISHED",
-        },
-        {
-          run_id: "run_exp_xgb_02",
-          experiment_name: "demand_forecast_benchmarks",
-          model_name: "DemandFlow-XGBoost-Deep",
-          algorithm: "Extreme Gradient Boosting",
-          dataset_version: "ds_abc_2024_2026",
-          hyperparameters: { n_estimators: 120, learning_rate: 0.05, max_depth: 6 },
-          metrics: { mae: 4.89, rmse: 7.42, wape: 9.8, mape: 8.82, r2: 0.884 },
-          training_duration_sec: 29.1,
-          created_at: "2026-11-18 10:15:00",
-          artifact_uri: "s3://demandflow-mlops/models/xgboost/weights.pkl",
-          status: "FINISHED",
-        },
-        {
-          run_id: "run_exp_rf_03",
-          experiment_name: "demand_forecast_benchmarks",
-          model_name: "DemandFlow-RandomForest-Base",
-          algorithm: "Random Forest Regressor",
-          dataset_version: "ds_abc_2024_2026",
-          hyperparameters: { n_estimators: 150, max_depth: 10 },
-          metrics: { mae: 5.62, rmse: 8.10, wape: 11.5, mape: 10.35, r2: 0.850 },
-          training_duration_sec: 44.2,
-          created_at: "2026-11-16 11:20:00",
-          artifact_uri: "s3://demandflow-mlops/models/random_forest/weights.pkl",
-          status: "FINISHED",
-        },
-        {
-          run_id: "run_exp_naive_04",
-          experiment_name: "demand_forecast_benchmarks",
-          model_name: "Seasonal-Naive-Baseline",
-          algorithm: "7-Day Cyclical Naive",
-          dataset_version: "ds_abc_2024_2026",
-          hyperparameters: { cycle: 7 },
-          metrics: { mae: 10.20, rmse: 14.50, wape: 19.4, mape: 17.46, r2: 0.690 },
-          training_duration_sec: 0.5,
-          created_at: "2026-11-01 08:00:00",
-          artifact_uri: "s3://demandflow-mlops/models/naive/weights.pkl",
-          status: "FINISHED",
-        },
-      ];
-      setExperiments(fallbackRuns);
-      setSelectedRun(fallbackRuns[0]);
+      const data = await api.getExperiments();
+      setExperiments(data);
+      if (data.length > 0) setSelectedRun(data[0]);
+    } catch (err) {
+      console.error("Failed to fetch experiments:", err);
+      toast.error("Failed to fetch experiments from backend");
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getExperiments()
+      .then((data) => {
+        if (!active) return;
+        setExperiments(data);
+        if (data.length > 0) setSelectedRun(data[0]);
+      })
+      .catch((err) => {
+        if (!active) return;
+        console.error("Failed to fetch experiments:", err);
+        toast.error("Failed to fetch experiments from backend");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   return (
     <DashboardLayout>
@@ -140,9 +75,14 @@ export default function ExperimentTrackingPage() {
         <div className="rounded-2xl border border-border bg-card overflow-hidden shadow-xs">
           <div className="p-4 border-b border-border flex items-center justify-between">
             <span className="font-bold text-sm">Tracked Experiment Runs ({experiments.length})</span>
-            <span className="text-xs text-[#00adb5] font-semibold flex items-center gap-1">
-              <Trophy className="size-3.5" /> Best Validated: DemandFlow-Ensemble-Meta (WAPE 8.4%)
-            </span>
+            {experiments.length > 0 && (() => {
+              const bestExp = [...experiments].sort((a, b) => a.metrics.wape - b.metrics.wape)[0];
+              return (
+                <span className="text-xs text-[#00adb5] font-semibold flex items-center gap-1">
+                  <Trophy className="size-3.5" /> Best Validated: {bestExp.model_name} (WAPE {bestExp.metrics.wape}%)
+                </span>
+              );
+            })()}
           </div>
 
           <div className="overflow-x-auto">
