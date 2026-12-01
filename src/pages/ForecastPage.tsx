@@ -7,63 +7,82 @@ import {
 import { DashboardLayout } from "@/components/DashboardLayout";
 import { api, ForecastResponse, Warehouse, ProductItem } from "@/lib/api";
 import {
-  Download, Calendar, TrendingUp, TrendingDown,
-  ArrowUpRight, ArrowDownRight, Target, Minus, RefreshCw,
-  Brain, ShieldCheck, Sparkles, Filter, AlertCircle
+  Download, Calendar, TrendingUp, Brain,
 } from "lucide-react";
 import { toast } from "sonner";
 
 export default function ForecastPage() {
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
-  const [selectedWarehouse, setSelectedWarehouse] = useState("wh_nagpur");
-  const [selectedProduct, setSelectedProduct] = useState("prod_laptop_pro");
+  const [selectedWarehouse, setSelectedWarehouse] = useState("all");
+  const [selectedProduct, setSelectedProduct] = useState("all");
   const [selectedModel, setSelectedModel] = useState("ensemble");
   const [horizon, setHorizon] = useState(30);
+  const [promotionActive, setPromotionActive] = useState(false);
   const [loading, setLoading] = useState(false);
   const [forecastData, setForecastData] = useState<ForecastResponse | null>(null);
 
   // Initialize facilities & products
   useEffect(() => {
-    async function initData() {
-      try {
-        const [whs, prods] = await Promise.all([
-          api.getWarehouses("comp_abc"),
-          api.getProducts(),
-        ]);
+    let active = true;
+    Promise.all([api.getWarehouses("comp_abc"), api.getProducts()])
+      .then(([whs, prods]) => {
+        if (!active) return;
         setWarehouses(whs);
         setProducts(prods);
-        if (prods.length > 0) setSelectedProduct(prods[0].id);
-      } catch (err) {
+      })
+      .catch((err) => {
         console.error("Initialization error:", err);
-      }
-    }
-    initData();
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Fetch forecast whenever parameters change
   useEffect(() => {
-    fetchForecast();
-  }, [selectedWarehouse, selectedProduct, selectedModel, horizon]);
-
-  const fetchForecast = async () => {
-    setLoading(true);
-    try {
-      const res = await api.generateForecast({
+    let active = true;
+    api
+      .generateForecast({
         company_id: "comp_abc",
         warehouse_id: selectedWarehouse,
-        product_id: selectedProduct,
+        product_id: selectedProduct === "all" ? undefined : selectedProduct,
         horizon_days: horizon,
         model_name: selectedModel,
+        level: selectedProduct === "all" ? "aggregate" : "product",
+        promotion: promotionActive ? 1 : 0,
+      })
+      .then((res) => {
+        if (active) setForecastData(res);
+      })
+      .catch((err) => {
+        if (!active) return;
+        console.error(err);
+        const msg = err instanceof Error ? err.message : "Forecasting service error";
+        toast.error(msg);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
-      setForecastData(res);
-    } catch (err) {
-      console.error(err);
-      toast.error("Forecasting service responded with fallback");
-    } finally {
-      setLoading(false);
+    return () => {
+      active = false;
+    };
+  }, [selectedWarehouse, selectedProduct, selectedModel, horizon, promotionActive]);
+
+  const handleWarehouseChange = (whId: string) => {
+    setSelectedWarehouse(whId);
+    if (whId !== "all" && selectedProduct !== "all") {
+      const prod = products.find((p) => p.id === selectedProduct);
+      if (prod && prod.warehouse_id !== whId) {
+        setSelectedProduct("all");
+      }
     }
   };
+
+  const visibleProducts =
+    selectedWarehouse === "all"
+      ? products
+      : products.filter((p) => p.warehouse_id === selectedWarehouse);
 
   // Combine historical and future points for the unified chart
   const chartData = [
@@ -139,7 +158,7 @@ export default function ForecastPage() {
         </div>
 
         {/* Filter Controls Bar */}
-        <div className="rounded-2xl border border-border bg-card p-4 shadow-xs">
+        <div className="rounded-2xl border border-border bg-card p-4 shadow-xs space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div>
               <label className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider block mb-1.5">
@@ -150,7 +169,8 @@ export default function ForecastPage() {
                 onChange={(e) => setSelectedProduct(e.target.value)}
                 className="w-full text-xs px-3 py-2 rounded-xl border border-border bg-background focus:ring-2 focus:ring-[#00adb5]"
               >
-                {products.map((p) => (
+                <option value="all">All Products (Aggregated)</option>
+                {visibleProducts.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.sku})
                   </option>
@@ -164,7 +184,7 @@ export default function ForecastPage() {
               </label>
               <select
                 value={selectedWarehouse}
-                onChange={(e) => setSelectedWarehouse(e.target.value)}
+                onChange={(e) => handleWarehouseChange(e.target.value)}
                 className="w-full text-xs px-3 py-2 rounded-xl border border-border bg-background focus:ring-2 focus:ring-[#00adb5]"
               >
                 <option value="all">All Facilities (Aggregated)</option>
@@ -185,10 +205,13 @@ export default function ForecastPage() {
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="w-full text-xs px-3 py-2 rounded-xl border border-border bg-background focus:ring-2 focus:ring-[#00adb5]"
               >
-                <option value="ensemble">Ensemble Meta-Model (Recommended)</option>
-                <option value="gradient_boosting">Gradient Boosting (XGBoost style)</option>
+                <option value="ensemble">NNLS Ensemble (GBM + RF + LightGBM)</option>
+                <option value="lightgbm">LightGBM Regressor</option>
+                <option value="gradient_boosting">Gradient Boosting (scikit-learn)</option>
                 <option value="random_forest">Random Forest Regressor</option>
                 <option value="seasonal_naive">Seasonal Naive Baseline (7-Day)</option>
+                <option value="moving_average_7">Moving Average Baseline (7-Day)</option>
+                <option value="naive">Naive Baseline (Last Value)</option>
               </select>
             </div>
 
@@ -209,45 +232,89 @@ export default function ForecastPage() {
               </select>
             </div>
           </div>
+
+          <div className="flex items-center justify-between pt-1 text-xs">
+            <label className="inline-flex items-center gap-2 cursor-pointer text-muted-foreground font-medium">
+              <input
+                type="checkbox"
+                checked={promotionActive}
+                onChange={(e) => setPromotionActive(e.target.checked)}
+                className="accent-[#00adb5]"
+              />
+              Simulate Promotional Campaign Active Across Future Horizon
+            </label>
+            {loading && <span className="text-[#00adb5] font-semibold">Running backtest & inference...</span>}
+          </div>
         </div>
 
         {/* Model Validation & Accuracy Metrics Banner */}
         {forecastData && (
-          <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-950/60 bg-indigo-50/50 dark:bg-indigo-950/20 p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="size-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold">
-                <Brain className="size-5" />
+          <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-950/60 bg-indigo-50/50 dark:bg-indigo-950/20 p-4 space-y-3">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="size-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold">
+                  <Brain className="size-5" />
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                    Active Algorithm: {forecastData.model_used}
+                  </span>
+                  <h4 className="text-sm font-bold text-foreground">
+                    Version: {forecastData.model_version} • Scope: {forecastData.granularity_level || "aggregate"} ({forecastData.observations_count || "—"} days) • {forecastData.generated_at}
+                  </h4>
+                </div>
               </div>
-              <div>
-                <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
-                  Active Algorithm: {forecastData.model_used}
-                </span>
-                <h4 className="text-sm font-bold text-foreground">
-                  Model Version: {forecastData.model_version} • Generated: {forecastData.generated_at}
-                </h4>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
+                  <span className="text-[10px] text-muted-foreground uppercase font-bold">WAPE (Holdout)</span>
+                  <div className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">
+                    {forecastData.metrics.wape}%
+                  </div>
+                </div>
+                <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
+                  <span className="text-[10px] text-muted-foreground uppercase font-bold">MAE</span>
+                  <div className="text-sm font-extrabold text-foreground">{forecastData.metrics.mae}</div>
+                </div>
+                <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
+                  <span className="text-[10px] text-muted-foreground uppercase font-bold">RMSE</span>
+                  <div className="text-sm font-extrabold text-foreground">{forecastData.metrics.rmse}</div>
+                </div>
+                <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
+                  <span className="text-[10px] text-muted-foreground uppercase font-bold">R² Score</span>
+                  <div className="text-sm font-extrabold text-[#00adb5]">{forecastData.metrics.r2}</div>
+                </div>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
-                <span className="text-[10px] text-muted-foreground uppercase font-bold">WAPE</span>
-                <div className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">
-                  {forecastData.metrics.wape}%
+            {forecastData.backtest && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-indigo-200/50 dark:border-indigo-900/50 text-[11px]">
+                <div>
+                  <span className="text-muted-foreground">CV WAPE ({forecastData.backtest.n_splits}-fold):</span>{" "}
+                  <strong className="text-foreground">
+                    {forecastData.backtest.wape_mean}% ± {forecastData.backtest.wape_std}%
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">CV Bias:</span>{" "}
+                  <strong className="text-foreground">
+                    {forecastData.backtest.bias_mean} ± {forecastData.backtest.bias_std}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Skill vs Seasonal Naive:</span>{" "}
+                  <strong className="text-[#00adb5]">
+                    {(forecastData.backtest.skill_score_vs_seasonal_naive * 100).toFixed(1)}%
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">90% Conformal Coverage:</span>{" "}
+                  <strong className="text-foreground">
+                    {forecastData.backtest.empirical_coverage_90}% (±{forecastData.backtest.conformal_q90})
+                  </strong>
                 </div>
               </div>
-              <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
-                <span className="text-[10px] text-muted-foreground uppercase font-bold">MAE</span>
-                <div className="text-sm font-extrabold text-foreground">{forecastData.metrics.mae}</div>
-              </div>
-              <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
-                <span className="text-[10px] text-muted-foreground uppercase font-bold">RMSE</span>
-                <div className="text-sm font-extrabold text-foreground">{forecastData.metrics.rmse}</div>
-              </div>
-              <div className="bg-card px-3 py-1.5 rounded-xl border border-border text-center">
-                <span className="text-[10px] text-muted-foreground uppercase font-bold">R² Score</span>
-                <div className="text-sm font-extrabold text-[#00adb5]">{forecastData.metrics.r2}</div>
-              </div>
-            </div>
+            )}
           </div>
         )}
 

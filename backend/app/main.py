@@ -1,20 +1,31 @@
-import os
 import uuid
-import pandas as pd
 from datetime import datetime
-from typing import List, Optional
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query
+
+import pandas as pd
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+
 from .models.schemas import (
-    CompanyBase, CompanyCreate, WarehouseBase, WarehouseCreate,
-    ProductBase, ProductCreate, DatasetItem, DatasetValidationReport,
-    ForecastRequest, ForecastResponse, InventoryRecommendation,
-    ExperimentRun, RegisteredModel, PipelineRun, MonitoringOverview,
-    AlertItem, WhatIfRequest
+    AlertItem,
+    CompanyBase,
+    CompanyCreate,
+    DatasetItem,
+    ExperimentRun,
+    ForecastRequest,
+    ForecastResponse,
+    InventoryRecommendation,
+    MonitoringOverview,
+    PipelineRun,
+    ProductBase,
+    ProductCreate,
+    RegisteredModel,
+    WarehouseBase,
+    WarehouseCreate,
+    WhatIfRequest,
 )
 from .services.data_service import data_service
-from .services.ml_engine import ml_engine
 from .services.inventory_service import inventory_service
+from .services.ml_engine import ml_engine
 from .services.mlops_service import mlops_service
 
 app = FastAPI(
@@ -48,7 +59,7 @@ def health_check():
     }
 
 # ----------------- Companies -----------------
-@app.get("/api/companies", response_model=List[CompanyBase])
+@app.get("/api/companies", response_model=list[CompanyBase])
 def list_companies():
     return list(data_service.companies.values())
 
@@ -66,8 +77,8 @@ def create_company(item: CompanyCreate):
     return new_comp
 
 # ----------------- Warehouses -----------------
-@app.get("/api/warehouses", response_model=List[WarehouseBase])
-def list_warehouses(company_id: Optional[str] = None):
+@app.get("/api/warehouses", response_model=list[WarehouseBase])
+def list_warehouses(company_id: str | None = None):
     items = list(data_service.warehouses.values())
     if company_id and company_id != "all":
         items = [w for w in items if w.company_id == company_id]
@@ -92,11 +103,11 @@ def create_warehouse(item: WarehouseCreate):
     return new_wh
 
 # ----------------- Products -----------------
-@app.get("/api/products", response_model=List[ProductBase])
+@app.get("/api/products", response_model=list[ProductBase])
 def list_products(
-    warehouse_id: Optional[str] = None,
-    category: Optional[str] = None,
-    search: Optional[str] = None
+    warehouse_id: str | None = None,
+    category: str | None = None,
+    search: str | None = None
 ):
     items = list(data_service.products.values())
     if warehouse_id and warehouse_id != "all":
@@ -159,7 +170,7 @@ def delete_product(product_id: str):
     raise HTTPException(status_code=404, detail="Product not found")
 
 # ----------------- Datasets -----------------
-@app.get("/api/datasets", response_model=List[DatasetItem])
+@app.get("/api/datasets", response_model=list[DatasetItem])
 def list_datasets():
     return data_service.datasets
 
@@ -207,14 +218,19 @@ async def upload_dataset(
 # ----------------- Forecasting -----------------
 @app.post("/api/forecast", response_model=ForecastResponse)
 def generate_forecast(req: ForecastRequest):
-    return ml_engine.generate_forecast(
-        company_id=req.company_id or "comp_abc",
-        warehouse_id=req.warehouse_id or "all",
-        product_id=req.product_id,
-        category=req.category,
-        horizon_days=req.horizon_days,
-        model_name=req.model_name or "ensemble"
-    )
+    try:
+        return ml_engine.generate_forecast(
+            company_id=req.company_id or "comp_abc",
+            warehouse_id=req.warehouse_id or "all",
+            product_id=req.product_id,
+            category=req.category,
+            horizon_days=req.horizon_days,
+            model_name=req.model_name or "ensemble",
+            level=req.level or "aggregate",
+            promotion=req.promotion if req.promotion is not None else 0,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 @app.get("/api/forecast/{forecast_id}")
 def get_forecast(forecast_id: str):
@@ -222,15 +238,15 @@ def get_forecast(forecast_id: str):
     return ml_engine.generate_forecast("comp_abc", "all", horizon_days=30)
 
 # ----------------- Inventory Optimization -----------------
-@app.get("/api/inventory/recommendations", response_model=List[InventoryRecommendation])
+@app.get("/api/inventory/recommendations", response_model=list[InventoryRecommendation])
 def get_inventory_recommendations(
-    warehouse_id: Optional[str] = None,
-    category: Optional[str] = None
+    warehouse_id: str | None = None,
+    category: str | None = None
 ):
     return inventory_service.get_recommendations(warehouse_id=warehouse_id, category=category)
 
 # ----------------- Models & MLflow Registry -----------------
-@app.get("/api/models", response_model=List[RegisteredModel])
+@app.get("/api/models", response_model=list[RegisteredModel])
 def list_models():
     return mlops_service.models
 
@@ -249,17 +265,17 @@ def rollback_model(model_id: str):
         raise HTTPException(status_code=404, detail=str(e))
 
 # ----------------- Experiments -----------------
-@app.get("/api/experiments", response_model=List[ExperimentRun])
+@app.get("/api/experiments", response_model=list[ExperimentRun])
 def list_experiments():
     return mlops_service.experiments
 
 # ----------------- Pipelines -----------------
-@app.get("/api/pipelines", response_model=List[PipelineRun])
+@app.get("/api/pipelines", response_model=list[PipelineRun])
 def list_pipelines():
     return mlops_service.pipeline_runs
 
 @app.post("/api/pipelines/run", response_model=PipelineRun)
-def trigger_pipeline(pipeline_name: Optional[str] = "Nightly-Demand-Retraining-Pipeline"):
+def trigger_pipeline(pipeline_name: str | None = "Nightly-Demand-Retraining-Pipeline"):
     return mlops_service.run_pipeline(pipeline_name=pipeline_name, trigger="manual")
 
 # ----------------- Monitoring & Drift -----------------
@@ -268,7 +284,7 @@ def get_monitoring():
     return mlops_service.get_monitoring_overview()
 
 # ----------------- Alerts -----------------
-@app.get("/api/alerts", response_model=List[AlertItem])
+@app.get("/api/alerts", response_model=list[AlertItem])
 def list_alerts():
     return mlops_service.alerts
 

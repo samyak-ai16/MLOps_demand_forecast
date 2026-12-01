@@ -109,6 +109,35 @@ export interface ForecastPoint {
   upper_bound: number;
 }
 
+export interface ForecastMetrics {
+  mae: number;
+  rmse: number;
+  wape: number;
+  mape: number;
+  r2: number;
+  bias?: number;
+}
+
+export interface BacktestSummary {
+  n_splits: number;
+  gap: number;
+  wape_mean: number;
+  wape_std: number;
+  mae_mean: number;
+  mae_std: number;
+  rmse_mean: number;
+  rmse_std: number;
+  bias_mean: number;
+  bias_std: number;
+  skill_score_vs_seasonal_naive: number;
+  empirical_coverage_90: number;
+  conformal_q90: number;
+  baselines: Record<string, ForecastMetrics>;
+  ensemble_weights?: Record<string, number> | null;
+  ensemble_beats_best_member?: boolean | null;
+  best_single_model?: string | null;
+}
+
 export interface ForecastResponse {
   forecast_id: string;
   company_id: string;
@@ -119,15 +148,12 @@ export interface ForecastResponse {
   model_version: string;
   horizon_days: number;
   generated_at: string;
-  metrics: {
-    mae: number;
-    rmse: number;
-    wape: number;
-    mape: number;
-    r2: number;
-  };
+  metrics: ForecastMetrics;
   points: ForecastPoint[];
   historical_points: Array<{ date: string; actual: number; predicted: null }>;
+  granularity_level?: string;
+  observations_count?: number;
+  backtest?: BacktestSummary | null;
 }
 
 export interface RegisteredModel {
@@ -359,6 +385,8 @@ export const api = {
     category?: string;
     horizon_days?: number;
     model_name?: string;
+    level?: string;
+    promotion?: number | number[];
   }) =>
     apiFetch<ForecastResponse>("/api/forecast", {
       method: "POST",

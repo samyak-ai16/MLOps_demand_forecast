@@ -1,29 +1,30 @@
-from pydantic import BaseModel, Field
-from typing import List, Optional, Dict, Any, Union
-from datetime import datetime
-from enum import Enum
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel
+
 
 # Enums
-class ModelStatus(str, Enum):
+class ModelStatus(StrEnum):
     PRODUCTION = "production"
     STAGING = "staging"
     DEVELOPMENT = "development"
     ARCHIVED = "archived"
 
-class PipelineStatus(str, Enum):
+class PipelineStatus(StrEnum):
     IDLE = "idle"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
     WARNING = "warning"
 
-class AlertSeverity(str, Enum):
+class AlertSeverity(StrEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
     CRITICAL = "critical"
 
-class AlertCategory(str, Enum):
+class AlertCategory(StrEnum):
     INVENTORY_SHORTAGE = "inventory_shortage"
     EXPECTED_STOCKOUT = "expected_stockout"
     EXCESS_INVENTORY = "excess_inventory"
@@ -42,8 +43,8 @@ class CompanyBase(BaseModel):
 
 class CompanyCreate(BaseModel):
     name: str
-    industry: Optional[str] = "Retail & Distribution"
-    currency: Optional[str] = "INR"
+    industry: str | None = "Retail & Distribution"
+    currency: str | None = "INR"
 
 class WarehouseBase(BaseModel):
     id: str
@@ -62,7 +63,7 @@ class WarehouseCreate(BaseModel):
     name: str
     city: str
     state: str
-    country: Optional[str] = "India"
+    country: str | None = "India"
     capacity_sqft: int
     manager: str
 
@@ -75,7 +76,7 @@ class ProductBase(BaseModel):
     category: str
     brand: str
     sku: str
-    description: Optional[str] = ""
+    description: str | None = ""
     unit_price: float
     cost_price: float
     supplier: str
@@ -83,8 +84,8 @@ class ProductBase(BaseModel):
     minimum_stock: int
     maximum_stock: int
     lead_time_days: int
-    demand_trend: Optional[str] = "stable"
-    predicted_demand_7d: Optional[int] = 0
+    demand_trend: str | None = "stable"
+    predicted_demand_7d: int | None = 0
 
 class ProductCreate(BaseModel):
     company_id: str
@@ -93,7 +94,7 @@ class ProductCreate(BaseModel):
     category: str
     brand: str
     sku: str
-    description: Optional[str] = ""
+    description: str | None = ""
     unit_price: float
     cost_price: float
     supplier: str
@@ -123,16 +124,19 @@ class InventoryRecommendation(BaseModel):
 
 # Forecast Request & Response
 class ForecastRequest(BaseModel):
-    company_id: Optional[str] = "comp_abc"
-    warehouse_id: Optional[str] = "wh_nagpur"
-    product_id: Optional[str] = None
-    category: Optional[str] = None
-    horizon_days: int = 30 # 7, 14, 30, 60, 90
-    model_name: Optional[str] = "ensemble" # seasonal_naive, random_forest, xgboost, ensemble
+    company_id: str | None = "comp_abc"
+    warehouse_id: str | None = "wh_nagpur"
+    product_id: str | None = None
+    category: str | None = None
+    horizon_days: int = 30  # 1 - 365
+    model_name: str | None = "ensemble"  # naive, seasonal_naive, moving_average_7, random_forest, gradient_boosting, lightgbm, ensemble
+    level: str | None = "aggregate"  # aggregate | category | product
+    promotion: int | list[int] | None = 0  # optional future promo schedule (scalar 0/1 or per-day list)
+    include_baselines: bool | None = True
 
 class ForecastPoint(BaseModel):
     date: str
-    actual: Optional[float] = None
+    actual: float | None = None
     predicted: float
     lower_bound: float
     upper_bound: float
@@ -143,20 +147,43 @@ class ForecastMetrics(BaseModel):
     wape: float
     mape: float
     r2: float
+    bias: float | None = 0.0
+
+class BacktestSummary(BaseModel):
+    n_splits: int
+    gap: int
+    wape_mean: float
+    wape_std: float
+    mae_mean: float
+    mae_std: float
+    rmse_mean: float
+    rmse_std: float
+    bias_mean: float
+    bias_std: float
+    skill_score_vs_seasonal_naive: float
+    empirical_coverage_90: float
+    conformal_q90: float
+    baselines: dict[str, ForecastMetrics]
+    ensemble_weights: dict[str, float] | None = None
+    ensemble_beats_best_member: bool | None = None
+    best_single_model: str | None = None
 
 class ForecastResponse(BaseModel):
     forecast_id: str
     company_id: str
     warehouse_id: str
-    product_id: Optional[str] = None
-    product_name: Optional[str] = None
+    product_id: str | None = None
+    product_name: str | None = None
     model_used: str
     model_version: str
     horizon_days: int
     generated_at: str
     metrics: ForecastMetrics
-    points: List[ForecastPoint]
-    historical_points: List[Dict[str, Any]]
+    points: list[ForecastPoint]
+    historical_points: list[dict[str, Any]]
+    granularity_level: str | None = "aggregate"
+    observations_count: int | None = None
+    backtest: BacktestSummary | None = None
 
 # Datasets
 class DatasetValidationReport(BaseModel):
@@ -167,10 +194,10 @@ class DatasetValidationReport(BaseModel):
     missing_values_count: int
     duplicate_rows_count: int
     outliers_detected: int
-    columns_detected: List[str]
-    missing_columns: List[str]
+    columns_detected: list[str]
+    missing_columns: list[str]
     quality_score: float # 0 - 100%
-    issues: List[str]
+    issues: list[str]
 
 class DatasetItem(BaseModel):
     id: str
@@ -185,15 +212,15 @@ class DatasetItem(BaseModel):
     status: str # ready, processing, error
     uploaded_at: str
     last_updated: str
-    validation_report: Optional[DatasetValidationReport] = None
+    validation_report: DatasetValidationReport | None = None
 
 # MLOps & Experiment Tracking
 class Hyperparameters(BaseModel):
-    n_estimators: Optional[int] = 100
-    learning_rate: Optional[float] = 0.05
-    max_depth: Optional[int] = 6
-    lag_days: Optional[List[int]] = [1, 7, 14, 30]
-    rolling_windows: Optional[List[int]] = [7, 14, 30]
+    n_estimators: int | None = 100
+    learning_rate: float | None = 0.05
+    max_depth: int | None = 6
+    lag_days: list[int] | None = [1, 7, 14, 30]
+    rolling_windows: list[int] | None = [7, 14, 30]
 
 class ExperimentRun(BaseModel):
     run_id: str
@@ -201,7 +228,7 @@ class ExperimentRun(BaseModel):
     model_name: str
     algorithm: str
     dataset_version: str
-    hyperparameters: Dict[str, Any]
+    hyperparameters: dict[str, Any]
     metrics: ForecastMetrics
     training_duration_sec: float
     created_at: str
@@ -221,7 +248,7 @@ class RegisteredModel(BaseModel):
     wape: float
     r2: float
     trained_at: str
-    deployed_at: Optional[str] = None
+    deployed_at: str | None = None
     description: str
 
 # Pipeline
@@ -229,17 +256,17 @@ class PipelineStageLog(BaseModel):
     stage_name: str
     status: str
     duration_sec: float
-    logs: List[str]
-    metrics: Optional[Dict[str, Any]] = None
+    logs: list[str]
+    metrics: dict[str, Any] | None = None
 
 class PipelineRun(BaseModel):
     run_id: str
     pipeline_name: str
     started_at: str
-    completed_at: Optional[str] = None
+    completed_at: str | None = None
     status: PipelineStatus
     duration_sec: float
-    stages: List[PipelineStageLog]
+    stages: list[PipelineStageLog]
     triggered_by: str # manual, scheduled, drift_threshold
 
 # Model Monitoring & Drift
@@ -260,7 +287,7 @@ class MonitoringOverview(BaseModel):
     data_freshness_hours: float
     data_drift_score: float
     drift_detected: bool
-    feature_drift_details: List[Dict[str, Any]]
+    feature_drift_details: list[dict[str, Any]]
     prediction_drift_detected: bool
     current_mae: float
     baseline_mae: float
@@ -275,7 +302,7 @@ class AlertItem(BaseModel):
     source: str
     timestamp: str
     is_read: bool = False
-    action_url: Optional[str] = None
+    action_url: str | None = None
 
 # What-If Request
 class WhatIfRequest(BaseModel):

@@ -1,13 +1,17 @@
 import os
-import json
-import math
+from datetime import datetime, timedelta
+
 import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta
-from typing import List, Dict, Any, Optional, Tuple
+
 from ..models.schemas import (
-    CompanyBase, WarehouseBase, ProductBase, DatasetItem, DatasetValidationReport
+    CompanyBase,
+    DatasetItem,
+    DatasetValidationReport,
+    ProductBase,
+    WarehouseBase,
 )
+from .holidays import is_indian_holiday
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -17,18 +21,18 @@ class DataService:
 
     def __new__(cls):
         if cls._instance is None:
-            cls._instance = super(DataService, cls).__new__(cls)
+            cls._instance = super().__new__(cls)
             cls._instance.initialized = False
         return cls._instance
 
     def __init__(self):
         if self.initialized:
             return
-        self.companies: Dict[str, CompanyBase] = {}
-        self.warehouses: Dict[str, WarehouseBase] = {}
-        self.products: Dict[str, ProductBase] = {}
+        self.companies: dict[str, CompanyBase] = {}
+        self.warehouses: dict[str, WarehouseBase] = {}
+        self.products: dict[str, ProductBase] = {}
         self.sales_df: pd.DataFrame = pd.DataFrame()
-        self.datasets: List[DatasetItem] = []
+        self.datasets: list[DatasetItem] = []
         self._initialize_demo_data()
         self.initialized = True
 
@@ -179,8 +183,8 @@ class DataService:
                 is_promo = np.random.rand() < 0.08
                 promo_boost = 1.6 if is_promo else 1.0
 
-                # 4. Holiday effect
-                is_holiday = (month == 1 and d.day == 26) or (month == 8 and d.day == 15) or (month == 10 and d.day in (2, 24, 25)) or (month == 11 and d.day in (1, 12, 13))
+                # 4. Holiday effect from shared calendar
+                is_holiday = bool(is_indian_holiday(d))
                 holiday_boost = 1.4 if is_holiday else 1.0
 
                 # 5. Stochastic noise
