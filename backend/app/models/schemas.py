@@ -468,6 +468,83 @@ class AlertItem(BaseModel):
 class WhatIfRequest(BaseModel):
     product_id: str
     price_change_pct: float = 0.0 # e.g. -10 for 10% discount
+    discount_pct: float = 0.0
     marketing_boost_pct: float = 0.0 # e.g. +20 for ad campaign
+    promotion: bool = False
     holiday_season: bool = False
     supply_delay_days: int = 0
+
+
+# Analytics, Anomalies & System Logs
+class SalesSeriesPoint(BaseModel):
+    label: str
+    sales: int
+    revenue: float
+
+
+class CategoryPerformanceItem(BaseModel):
+    category: str
+    sales: int
+    revenue: float
+
+
+class FacilityPerformanceItem(BaseModel):
+    warehouse_id: str
+    facility_name: str
+    facility_type: str
+    sales: int
+    revenue: float
+
+
+class TopProductSalesItem(BaseModel):
+    product_id: str
+    name: str
+    category: str
+    units_sold: int
+    revenue: float
+    current_inventory: int
+    demand_trend: str = "stable"
+
+
+class YoYComparisonItem(BaseModel):
+    month: str
+    this_year: float
+    last_year: float
+
+
+class SalesAnalyticsResponse(BaseModel):
+    total_units: int
+    total_revenue: float
+    daily_avg_revenue: float
+    monthly_sales: list[SalesSeriesPoint]
+    daily_sales: list[SalesSeriesPoint]
+    category_performance: list[CategoryPerformanceItem]
+    facility_performance: list[FacilityPerformanceItem]
+    top_products: list[TopProductSalesItem]
+    yoy_comparison: list[YoYComparisonItem]
+
+
+class AnomalyItem(BaseModel):
+    id: str
+    product_id: str
+    product_name: str
+    warehouse_id: str
+    warehouse_name: str
+    facility_type: str
+    type: Literal["spike", "drop", "inventory", "data_quality"]
+    severity: AlertSeverity
+    description: str
+    expected: float
+    actual: float
+    deviation: str
+    date: str
+
+
+class SystemLogItem(BaseModel):
+    timestamp: str
+    event: str
+    service: str
+    model: str
+    version: str
+    status: Literal["success", "info", "warning", "error"]
+    message: str

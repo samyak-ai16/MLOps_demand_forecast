@@ -733,6 +733,9 @@ class MLOpsService:
     def rollback_model(self, model_id: str) -> RegisteredModel:
         return self.deploy_model(model_id)
 
+    def archive_model(self, model_id: str) -> RegisteredModel:
+        return self.store.archive_model(model_id)
+
     # ---------- APScheduler ----------
     def start_scheduler(self) -> None:
         enabled = os.environ.get("ENABLE_SCHEDULER", "false").lower() == "true"

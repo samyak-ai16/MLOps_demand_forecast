@@ -199,6 +199,24 @@ class MLOpsSQLiteStore:
             ).fetchone()
         return self._row_to_model(updated)
 
+    def archive_model(self, model_id: str) -> RegisteredModel:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM registered_models WHERE model_id = ?", (model_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError(f"Model ID {model_id} not found")
+            if row["stage"] == ModelStatus.PRODUCTION.value:
+                raise RuntimeError("Cannot archive the active Production model; deploy another version first.")
+            conn.execute(
+                "UPDATE registered_models SET stage = ? WHERE model_id = ?",
+                (ModelStatus.ARCHIVED.value, model_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM registered_models WHERE model_id = ?", (model_id,)
+            ).fetchone()
+        return self._row_to_model(updated)
+
     @staticmethod
     def _row_to_model(row: sqlite3.Row) -> RegisteredModel:
         return RegisteredModel(

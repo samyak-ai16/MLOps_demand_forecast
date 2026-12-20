@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
+import requests
 
 from ..db import resolve_sqlite_path
 from ..models.schemas import (
@@ -238,11 +240,202 @@ class _StubErpConnector(DataConnector):
         )
 
 
-class ShopifyConnector(_StubErpConnector):
+class ShopifyConnector(DataConnector):
+    """
+    Shopify Admin REST API connector for store/fulfillment locations and orders.
+
+    Environment variables:
+      - SHOPIFY_SHOP_DOMAIN (e.g. my-store.myshopify.com)
+      - SHOPIFY_ACCESS_TOKEN (Admin API access token)
+      - SHOPIFY_API_VERSION (default: 2024-10)
+      - SHOPIFY_COMPANY_ID (default: comp_abc)
+      - SHOPIFY_DEFAULT_HUB_ID (optional parent_hub_id for store locations)
+      - SHOPIFY_DEFAULT_WAREHOUSE_ID (fallback warehouse_id if order.location_id is null)
+    """
+
     connector_type = "shopify"
     display_name = "Shopify Admin API (Locations & Orders)"
-    env_prefix = "SHOPIFY"
-    # TODO: Implement GraphQL/REST calls to `/admin/api/locations.json` and `/orders.json`
+
+    def __init__(
+        self,
+        shop_domain: str | None = None,
+        access_token: str | None = None,
+        api_version: str | None = None,
+    ):
+        raw_domain = (shop_domain or os.environ.get("SHOPIFY_SHOP_DOMAIN") or "").strip()
+        raw_domain = re.sub(r"^https?://", "", raw_domain).rstrip("/")
+        self.shop_domain = raw_domain
+        self.access_token = (
+            access_token
+            or os.environ.get("SHOPIFY_ACCESS_TOKEN")
+            or os.environ.get("SHOPIFY_API_KEY")
+            or ""
+        ).strip()
+        self.api_version = (api_version or os.environ.get("SHOPIFY_API_VERSION") or "2024-10").strip()
+        self.company_id = (os.environ.get("SHOPIFY_COMPANY_ID") or "comp_abc").strip()
+        raw_hub = (os.environ.get("SHOPIFY_DEFAULT_HUB_ID") or "").strip()
+        self.default_hub_id = raw_hub or None
+        self.default_warehouse_id = (
+            os.environ.get("SHOPIFY_DEFAULT_WAREHOUSE_ID") or "wh_nagpur"
+        ).strip()
+
+    def is_configured(self) -> bool:
+        return bool(self.shop_domain and self.access_token)
+
+    def _headers(self) -> dict[str, str]:
+        if not self.is_configured():
+            raise ConnectorError(
+                "ShopifyConnector is not configured. Set SHOPIFY_SHOP_DOMAIN and SHOPIFY_ACCESS_TOKEN."
+            )
+        return {
+            "X-Shopify-Access-Token": self.access_token,
+            "Accept": "application/json",
+        }
+
+    def _get_json(self, url: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any], str | None]:
+        try:
+            resp = requests.get(url, headers=self._headers(), params=params, timeout=30)
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise ConnectorError(f"Shopify API request failed: {exc}") from exc
+
+        next_url: str | None = None
+        link_header = resp.headers.get("Link") or resp.headers.get("link") or ""
+        if link_header:
+            for part in link_header.split(","):
+                if 'rel="next"' in part:
+                    match = re.search(r"<([^>]+)>", part)
+                    if match:
+                        next_url = match.group(1)
+                    break
+        return resp.json(), next_url
+
+    def fetch_facilities(self) -> list[WarehouseBase]:
+        url = f"https://{self.shop_domain}/admin/api/{self.api_version}/locations.json"
+        payload, _ = self._get_json(url)
+        locations = payload.get("locations") or []
+
+        facilities: list[WarehouseBase] = []
+        for loc in locations:
+            loc_id = loc.get("id")
+            if loc_id is None:
+                continue
+            name = str(loc.get("name") or f"Shopify Location {loc_id}").strip()
+            is_wh = any(tok in name.lower() for tok in ("warehouse", "fulfillment", "dc", "hub"))
+            facility_type = "warehouse" if is_wh else "store"
+            facilities.append(
+                WarehouseBase(
+                    id=f"shopify_loc_{loc_id}",
+                    company_id=self.company_id,
+                    name=name,
+                    facility_type=facility_type,
+                    parent_hub_id=self.default_hub_id if facility_type == "store" else None,
+                    city=str(loc.get("city") or "Unknown"),
+                    state=str(loc.get("province") or loc.get("province_code") or "Unknown"),
+                    country=str(loc.get("country_name") or loc.get("country_code") or "Unknown"),
+                    latitude=None,
+                    longitude=None,
+                    capacity_sqft=20000 if facility_type == "store" else 60000,
+                    current_utilization_pct=50.0,
+                    manager="Shopify Location Manager",
+                    status="operational" if loc.get("active", True) else "inactive",
+                    needs_review=False,
+                )
+            )
+        return facilities
+
+    def fetch_sales(self, since: datetime | None = None) -> pd.DataFrame:
+        url: str | None = f"https://{self.shop_domain}/admin/api/{self.api_version}/orders.json"
+        params: dict[str, Any] | None = {
+            "status": "any",
+            "limit": 250,
+            "fields": "id,created_at,location_id,discount_codes,line_items",
+        }
+        if since is not None:
+            params["created_at_min"] = since.isoformat()
+
+        aggregated: dict[tuple[str, str, str], dict[str, Any]] = {}
+        while url:
+            payload, next_url = self._get_json(url, params=params)
+            params = None  # Subsequent cursor URLs already carry query parameters
+            orders = payload.get("orders") or []
+            for order in orders:
+                if order.get("cancelled_at"):
+                    continue
+                created_raw = str(order.get("created_at") or "")
+                if len(created_raw) < 10:
+                    continue
+                order_date = created_raw[:10]
+                loc_id = order.get("location_id")
+                wh_id = f"shopify_loc_{loc_id}" if loc_id is not None else self.default_warehouse_id
+                has_order_promo = bool(order.get("discount_codes"))
+
+                for item in order.get("line_items") or []:
+                    qty = int(item.get("quantity") or 0)
+                    if qty <= 0:
+                        continue
+                    pid = str(
+                        item.get("sku")
+                        or item.get("product_id")
+                        or item.get("variant_id")
+                        or ""
+                    ).strip()
+                    if not pid:
+                        continue
+                    title = str(item.get("title") or item.get("name") or pid).strip()
+                    price = float(item.get("price") or 0.0)
+                    total_discount = float(item.get("total_discount") or 0.0)
+                    gross = max(0.0, price * qty)
+                    net_rev = max(0.0, gross - total_discount)
+
+                    key = (order_date, wh_id, pid)
+                    bucket = aggregated.get(key)
+                    if bucket is None:
+                        aggregated[key] = {
+                            "date": order_date,
+                            "company_id": self.company_id,
+                            "warehouse_id": wh_id,
+                            "product_id": pid,
+                            "product_name": title,
+                            "units_sold": qty,
+                            "gross": gross,
+                            "discount_amt": total_discount,
+                            "revenue": net_rev,
+                            "unit_price": price,
+                            "promotion": has_order_promo or total_discount > 0,
+                        }
+                    else:
+                        bucket["units_sold"] += qty
+                        bucket["gross"] += gross
+                        bucket["discount_amt"] += total_discount
+                        bucket["revenue"] += net_rev
+                        bucket["promotion"] = bucket["promotion"] or has_order_promo or total_discount > 0
+                        if bucket["units_sold"] > 0 and bucket["gross"] > 0:
+                            bucket["unit_price"] = round(bucket["gross"] / bucket["units_sold"], 2)
+
+            url = next_url
+
+        if not aggregated:
+            return pd.DataFrame(columns=["date", "product_id", "units_sold"])
+
+        rows: list[dict[str, Any]] = []
+        for b in aggregated.values():
+            disc_ratio = min(1.0, b["discount_amt"] / b["gross"]) if b["gross"] > 0 else 0.0
+            rows.append(
+                {
+                    "date": b["date"],
+                    "company_id": b["company_id"],
+                    "warehouse_id": b["warehouse_id"],
+                    "product_id": b["product_id"],
+                    "product_name": b["product_name"],
+                    "units_sold": b["units_sold"],
+                    "unit_price": round(b["unit_price"], 2),
+                    "discount": round(disc_ratio, 4),
+                    "promotion": bool(b["promotion"]),
+                    "revenue": round(b["revenue"], 2),
+                }
+            )
+        return pd.DataFrame(rows)
 
 
 class SapConnector(_StubErpConnector):
@@ -270,7 +463,7 @@ def list_connectors() -> list[ConnectorInfo]:
     connectors: list[tuple[DataConnector, str]] = [
         (CsvFolderConnector(), "Ingest facilities.csv and sales*.csv from CSV_CONNECTOR_DIR."),
         (SqlConnector(), "Pull facilities and daily_sales from CONNECTOR_SQL_DSN."),
-        (ShopifyConnector(), "TODO hook for Shopify Admin Locations & Orders API."),
+        (ShopifyConnector(), "Sync Shopify Admin Locations & Orders via SHOPIFY_SHOP_DOMAIN and SHOPIFY_ACCESS_TOKEN."),
         (SapConnector(), "TODO hook for SAP S/4HANA OData Plants & Sales."),
         (NetSuiteConnector(), "TODO hook for NetSuite SuiteTalk Locations & Transactions."),
         (SquareConnector(), "TODO hook for Square POS Locations & Orders."),

@@ -9,6 +9,11 @@ services:
     environment:
       - PORT=8000
       - ENVIRONMENT=production
+      - DATABASE_URL=sqlite:///app/data/app.db
+      - MLRUNS_DIR=/app/mlruns
+    volumes:
+      - demandflow_app_data:/app/app/data
+      - demandflow_mlruns:/app/mlruns
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -26,3 +31,7 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
+
+volumes:
+  demandflow_app_data:
+  demandflow_mlruns:

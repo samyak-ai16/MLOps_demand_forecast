@@ -12,24 +12,31 @@ import pandas as pd
 
 from ..db import AppDatabase, ConflictError, NotFoundError, ValidationError
 from ..models.schemas import (
+    AnomalyItem,
+    CategoryPerformanceItem,
     CompanyBase,
     CompanyCreate,
     DatasetItem,
     DatasetPreviewResponse,
     DatasetUploadResponse,
     DatasetUploadSummary,
+    FacilityPerformanceItem,
     NetworkConnection,
     NetworkNode,
     NetworkResponse,
     ProductBase,
     ProductCreate,
+    SalesAnalyticsResponse,
+    SalesSeriesPoint,
     ShortHistoryCombo,
     SupplyRouteBase,
     SupplyRouteCreate,
     SupplyRouteUpdate,
+    TopProductSalesItem,
     WarehouseBase,
     WarehouseCreate,
     WarehouseUpdate,
+    YoYComparisonItem,
 )
 from ..seed import seed_database
 from .data_validation import validate_sales_dataframe
@@ -161,8 +168,14 @@ class DataService:
         warehouse_id: str | None = None,
         category: str | None = None,
         search: str | None = None,
+        facility_type: str | None = None,
     ) -> list[ProductBase]:
-        items = list(self.warehouses and self.products.values())
+        items = list(self.products.values())
+        if facility_type and facility_type != "all":
+            matching_whs = {
+                w.id for w in self.warehouses.values() if w.facility_type == facility_type
+            }
+            items = [p for p in items if p.warehouse_id in matching_whs]
         if warehouse_id and warehouse_id != "all":
             items = [p for p in items if p.warehouse_id == warehouse_id]
         if category and category != "all":
@@ -171,7 +184,7 @@ class DataService:
             s = search.lower()
             items = [
                 p for p in items
-                if s in p.name.lower() or s in p.sku.lower() or s in p.brand.lower()
+                if s in p.name.lower() or s in p.sku.lower() or s in p.brand.lower() or s in p.id.lower()
             ]
         return items
 
@@ -661,6 +674,273 @@ class DataService:
             columns=columns,
             rows=rows,
         )
+
+    # ---------- Analytics & Anomalies ----------
+    def _filtered_sales(
+        self,
+        company_id: str | None = None,
+        warehouse_id: str | None = None,
+        facility_type: str | None = None,
+    ) -> pd.DataFrame:
+        df = self.sales_df.copy()
+        if df.empty:
+            return df
+        if company_id and company_id != "all":
+            df = df[df["company_id"] == company_id]
+        if facility_type and facility_type != "all":
+            matching_whs = {
+                w.id for w in self.warehouses.values() if w.facility_type == facility_type
+            }
+            df = df[df["warehouse_id"].isin(matching_whs)]
+        if warehouse_id and warehouse_id != "all":
+            df = df[df["warehouse_id"] == warehouse_id]
+        return df
+
+    def get_sales_analytics(
+        self,
+        company_id: str | None = "comp_abc",
+        warehouse_id: str | None = None,
+        facility_type: str | None = None,
+        days: int = 60,
+    ) -> SalesAnalyticsResponse:
+        df = self._filtered_sales(company_id=company_id, warehouse_id=warehouse_id, facility_type=facility_type)
+        if df.empty:
+            return SalesAnalyticsResponse(
+                total_units=0,
+                total_revenue=0.0,
+                daily_avg_revenue=0.0,
+                monthly_sales=[],
+                daily_sales=[],
+                category_performance=[],
+                facility_performance=[],
+                top_products=[],
+                yoy_comparison=[],
+            )
+
+        df["dt"] = pd.to_datetime(df["date"], errors="coerce")
+        df = df.dropna(subset=["dt"])
+
+        total_units = int(df["units_sold"].sum())
+        total_revenue = round(float(df["revenue"].sum()), 2)
+        n_days = max(1, int(df["dt"].dt.date.nunique()))
+        daily_avg_revenue = round(total_revenue / n_days, 2)
+
+        # Monthly progression
+        df["ym"] = df["dt"].dt.strftime("%Y-%m")
+        monthly_grp = df.groupby("ym", sort=True).agg({"units_sold": "sum", "revenue": "sum"}).reset_index()
+        monthly_sales = [
+            SalesSeriesPoint(
+                label=str(r["ym"]),
+                sales=int(r["units_sold"]),
+                revenue=round(float(r["revenue"]), 2),
+            )
+            for _, r in monthly_grp.tail(18).iterrows()
+        ]
+
+        # Recent daily series
+        max_dt = df["dt"].max()
+        cutoff = max_dt - pd.Timedelta(days=max(1, days - 1))
+        recent_df = df[df["dt"] >= cutoff]
+        daily_grp = recent_df.groupby("date", sort=True).agg({"units_sold": "sum", "revenue": "sum"}).reset_index()
+        daily_sales = [
+            SalesSeriesPoint(
+                label=str(r["date"]),
+                sales=int(r["units_sold"]),
+                revenue=round(float(r["revenue"]), 2),
+            )
+            for _, r in daily_grp.iterrows()
+        ]
+
+        # Category breakdown
+        cat_grp = (
+            df.groupby("category", as_index=False)
+            .agg({"units_sold": "sum", "revenue": "sum"})
+            .sort_values("revenue", ascending=False)
+        )
+        category_performance = [
+            CategoryPerformanceItem(
+                category=str(r["category"]),
+                sales=int(r["units_sold"]),
+                revenue=round(float(r["revenue"]), 2),
+            )
+            for _, r in cat_grp.iterrows()
+        ]
+
+        # Facility breakdown
+        fac_grp = (
+            df.groupby("warehouse_id", as_index=False)
+            .agg({"units_sold": "sum", "revenue": "sum"})
+            .sort_values("revenue", ascending=False)
+        )
+        facility_performance = []
+        for _, r in fac_grp.iterrows():
+            wid = str(r["warehouse_id"])
+            wh = self.warehouses.get(wid)
+            facility_performance.append(
+                FacilityPerformanceItem(
+                    warehouse_id=wid,
+                    facility_name=wh.name if wh else wid,
+                    facility_type=wh.facility_type if wh else "warehouse",
+                    sales=int(r["units_sold"]),
+                    revenue=round(float(r["revenue"]), 2),
+                )
+            )
+
+        # Top products
+        prod_grp = (
+            df.groupby(["product_id", "product_name", "category"], as_index=False)
+            .agg({"units_sold": "sum", "revenue": "sum"})
+            .sort_values("revenue", ascending=False)
+            .head(10)
+        )
+        top_products = []
+        for _, r in prod_grp.iterrows():
+            pid = str(r["product_id"])
+            prod = self.products.get(pid)
+            top_products.append(
+                TopProductSalesItem(
+                    product_id=pid,
+                    name=str(r["product_name"] or (prod.name if prod else pid)),
+                    category=str(r["category"]),
+                    units_sold=int(r["units_sold"]),
+                    revenue=round(float(r["revenue"]), 2),
+                    current_inventory=prod.current_inventory if prod else 0,
+                    demand_trend=(prod.demand_trend or "stable") if prod else "stable",
+                )
+            )
+
+        # Year-over-Year comparison using latest year vs prior year by month
+        df["year"] = df["dt"].dt.year
+        df["month_num"] = df["dt"].dt.month
+        latest_year = int(df["year"].max())
+        prior_year = latest_year - 1
+        this_yr = df[df["year"] == latest_year].groupby("month_num")["revenue"].sum().to_dict()
+        last_yr = df[df["year"] == prior_year].groupby("month_num")["revenue"].sum().to_dict()
+        month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        yoy_comparison = [
+            YoYComparisonItem(
+                month=month_names[m - 1],
+                this_year=round(float(this_yr.get(m, 0.0)), 2),
+                last_year=round(float(last_yr.get(m, 0.0)), 2),
+            )
+            for m in range(1, 13)
+            if (m in this_yr or m in last_yr)
+        ]
+
+        return SalesAnalyticsResponse(
+            total_units=total_units,
+            total_revenue=total_revenue,
+            daily_avg_revenue=daily_avg_revenue,
+            monthly_sales=monthly_sales,
+            daily_sales=daily_sales,
+            category_performance=category_performance,
+            facility_performance=facility_performance,
+            top_products=top_products,
+            yoy_comparison=yoy_comparison,
+        )
+
+    def detect_anomalies(
+        self,
+        company_id: str | None = "comp_abc",
+        warehouse_id: str | None = None,
+        facility_type: str | None = None,
+    ) -> list[AnomalyItem]:
+        df = self._filtered_sales(company_id=company_id, warehouse_id=warehouse_id, facility_type=facility_type)
+        anomalies: list[AnomalyItem] = []
+
+        if not df.empty:
+            df = df.sort_values("date")
+            for (wid, pid), grp in df.groupby(["warehouse_id", "product_id"]):
+                if len(grp) < 14:
+                    continue
+                recent = grp.tail(30)
+                mean_u = float(grp["units_sold"].mean())
+                std_u = float(grp["units_sold"].std())
+                if std_u < 1e-6:
+                    continue
+                wh = self.warehouses.get(str(wid))
+                wh_name = wh.name if wh else str(wid)
+                ftype = wh.facility_type if wh else "warehouse"
+                prod_name = str(recent.iloc[-1]["product_name"] or pid)
+
+                # Flag strongest recent spike or drop (> 2.2 sigma)
+                z_scores = (recent["units_sold"] - mean_u) / std_u
+                max_idx = z_scores.abs().idxmax()
+                z_val = float(z_scores.loc[max_idx])
+                if abs(z_val) >= 2.2:
+                    row = recent.loc[max_idx]
+                    actual = float(row["units_sold"])
+                    pct = ((actual - mean_u) / max(1.0, mean_u)) * 100.0
+                    is_spike = z_val > 0
+                    sev = "critical" if abs(z_val) >= 3.2 else "high" if abs(z_val) >= 2.7 else "medium"
+                    anomalies.append(
+                        AnomalyItem(
+                            id=f"anom_sales_{wid}_{pid}_{row['date']}",
+                            product_id=str(pid),
+                            product_name=prod_name,
+                            warehouse_id=str(wid),
+                            warehouse_name=wh_name,
+                            facility_type=ftype,
+                            type="spike" if is_spike else "drop",
+                            severity=sev,
+                            description=(
+                                f"Unusual demand {'surge' if is_spike else 'drop'} at {wh_name} "
+                                f"(z={z_val:+.2f} vs historical mean)."
+                            ),
+                            expected=round(mean_u, 1),
+                            actual=round(actual, 1),
+                            deviation=f"{pct:+.1f}%",
+                            date=str(row["date"]),
+                        )
+                    )
+
+        # Inventory anomalies from live product thresholds
+        for prod in self.list_products(warehouse_id=warehouse_id, facility_type=facility_type):
+            wh = self.warehouses.get(prod.warehouse_id)
+            wh_name = wh.name if wh else prod.warehouse_id
+            ftype = wh.facility_type if wh else "warehouse"
+            if prod.current_inventory <= prod.minimum_stock:
+                pct = ((prod.current_inventory - prod.minimum_stock) / max(1, prod.minimum_stock)) * 100.0
+                anomalies.append(
+                    AnomalyItem(
+                        id=f"anom_inv_low_{prod.id}",
+                        product_id=prod.id,
+                        product_name=prod.name,
+                        warehouse_id=prod.warehouse_id,
+                        warehouse_name=wh_name,
+                        facility_type=ftype,
+                        type="inventory",
+                        severity="critical" if prod.current_inventory <= prod.minimum_stock * 0.6 else "high",
+                        description=f"On-hand stock ({prod.current_inventory}) at or below minimum threshold ({prod.minimum_stock}) at {wh_name}.",
+                        expected=float(prod.minimum_stock),
+                        actual=float(prod.current_inventory),
+                        deviation=f"{pct:+.1f}%",
+                        date=datetime.now().strftime("%Y-%m-%d"),
+                    )
+                )
+            elif prod.current_inventory > prod.maximum_stock:
+                pct = ((prod.current_inventory - prod.maximum_stock) / max(1, prod.maximum_stock)) * 100.0
+                anomalies.append(
+                    AnomalyItem(
+                        id=f"anom_inv_high_{prod.id}",
+                        product_id=prod.id,
+                        product_name=prod.name,
+                        warehouse_id=prod.warehouse_id,
+                        warehouse_name=wh_name,
+                        facility_type=ftype,
+                        type="inventory",
+                        severity="low",
+                        description=f"Inventory exceeds maximum target ({prod.maximum_stock}) at {wh_name}.",
+                        expected=float(prod.maximum_stock),
+                        actual=float(prod.current_inventory),
+                        deviation=f"{pct:+.1f}%",
+                        date=datetime.now().strftime("%Y-%m-%d"),
+                    )
+                )
+
+        severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+        anomalies.sort(key=lambda a: (severity_order.get(a.severity, 9), a.date), reverse=False)
+        return anomalies
 
 
 data_service = DataService()

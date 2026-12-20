@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .db import ConflictError, NotFoundError, ValidationError
 from .models.schemas import (
     AlertItem,
+    AnomalyItem,
     CompanyBase,
     CompanyCreate,
     ConnectorInfo,
@@ -31,9 +32,11 @@ from .models.schemas import (
     ProductBase,
     ProductCreate,
     RegisteredModel,
+    SalesAnalyticsResponse,
     SupplyRouteBase,
     SupplyRouteCreate,
     SupplyRouteUpdate,
+    SystemLogItem,
     WarehouseBase,
     WarehouseCreate,
     WarehouseUpdate,
@@ -216,11 +219,13 @@ def list_products(
     warehouse_id: str | None = None,
     category: str | None = None,
     search: str | None = None,
+    facility_type: str | None = None,
 ):
     return data_service.list_products(
         warehouse_id=warehouse_id,
         category=category,
         search=search,
+        facility_type=facility_type,
     )
 
 
@@ -390,6 +395,16 @@ def rollback_model(model_id: str):
         raise HTTPException(status_code=404, detail=str(e)) from e
 
 
+@app.post("/api/models/{model_id}/archive", response_model=RegisteredModel)
+def archive_model(model_id: str):
+    try:
+        return mlops_service.archive_model(model_id)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
 # ----------------- Experiments -----------------
 @app.get("/api/experiments", response_model=list[ExperimentRun])
 def list_experiments():
@@ -428,34 +443,134 @@ def get_monitoring():
     return mlops_service.get_monitoring_overview()
 
 
-# ----------------- Alerts -----------------
+# ----------------- Alerts, Analytics, Anomalies & Logs -----------------
 @app.get("/api/alerts", response_model=list[AlertItem])
 def list_alerts():
     return mlops_service.alerts
+
+
+@app.get("/api/analytics/sales", response_model=SalesAnalyticsResponse)
+def get_sales_analytics(
+    company_id: str | None = "comp_abc",
+    warehouse_id: str | None = None,
+    facility_type: str | None = None,
+    days: int = Query(60, ge=7, le=365),
+):
+    return data_service.get_sales_analytics(
+        company_id=company_id,
+        warehouse_id=warehouse_id,
+        facility_type=facility_type,
+        days=days,
+    )
+
+
+@app.get("/api/anomalies", response_model=list[AnomalyItem])
+def list_anomalies(
+    company_id: str | None = "comp_abc",
+    warehouse_id: str | None = None,
+    facility_type: str | None = None,
+):
+    return data_service.detect_anomalies(
+        company_id=company_id,
+        warehouse_id=warehouse_id,
+        facility_type=facility_type,
+    )
+
+
+@app.get("/api/logs", response_model=list[SystemLogItem])
+def list_system_logs(status: str | None = None):
+    logs: list[SystemLogItem] = []
+
+    for run in mlops_service.pipeline_runs:
+        run_status: Literal["success", "info", "warning", "error"] = (
+            "success"
+            if run.status.value == "completed"
+            else "error"
+            if run.status.value == "failed"
+            else "warning"
+            if run.status.value == "warning"
+            else "info"
+        )
+        logs.append(
+            SystemLogItem(
+                timestamp=run.completed_at or run.started_at,
+                event="Pipeline Run",
+                service="MLOps Pipeline",
+                model=run.pipeline_name,
+                version=run.run_id,
+                status=run_status,
+                message=f"Triggered by {run.triggered_by}; duration {run.duration_sec}s across {len(run.stages)} stages.",
+            )
+        )
+
+    for exp in mlops_service.experiments[:25]:
+        logs.append(
+            SystemLogItem(
+                timestamp=exp.created_at,
+                event="Experiment Finished" if exp.status == "FINISHED" else "Experiment Event",
+                service="MLflow Tracker",
+                model=exp.model_name,
+                version=exp.dataset_version,
+                status="success" if exp.status == "FINISHED" else "warning",
+                message=f"{exp.algorithm} WAPE={exp.metrics.wape}% MAE={exp.metrics.mae} RMSE={exp.metrics.rmse}.",
+            )
+        )
+
+    for alert in mlops_service.alerts:
+        al_status: Literal["success", "info", "warning", "error"] = (
+            "error"
+            if alert.severity.value in ("critical", "high")
+            else "warning"
+            if alert.severity.value == "medium"
+            else "info"
+        )
+        logs.append(
+            SystemLogItem(
+                timestamp=alert.timestamp,
+                event=alert.title,
+                service=alert.source,
+                model=alert.category.value,
+                version="-",
+                status=al_status,
+                message=alert.message,
+            )
+        )
+
+    logs.sort(key=lambda l: l.timestamp, reverse=True)
+    if status and status != "all":
+        logs = [l for l in logs if l.status == status]
+    return logs[:100]
 
 
 # ----------------- What-If Simulation -----------------
 @app.post("/api/whatif")
 def simulate_whatif(req: WhatIfRequest):
     prod = data_service.products.get(req.product_id)
-    base_demand = prod.predicted_demand_7d if prod else 50
+    base_demand = prod.predicted_demand_7d if (prod and prod.predicted_demand_7d) else 50
 
-    price_factor = 1.0 + (-1.2 * (req.price_change_pct / 100.0))
+    # Price elasticity e = -1.2, discount uplift +2% per % discount, marketing +0.4, promo +20%, holiday +35%
+    price_factor = max(0.2, 1.0 + (-1.2 * (req.price_change_pct / 100.0)))
+    discount_factor = 1.0 + (0.02 * max(0.0, req.discount_pct))
     marketing_factor = 1.0 + (0.4 * (req.marketing_boost_pct / 100.0))
+    promo_factor = 1.2 if req.promotion else 1.0
     holiday_factor = 1.35 if req.holiday_season else 1.0
 
-    simulated_demand_7d = max(0, int(round(base_demand * price_factor * marketing_factor * holiday_factor)))
+    simulated_demand_7d = max(
+        0,
+        int(round(base_demand * price_factor * discount_factor * marketing_factor * promo_factor * holiday_factor)),
+    )
     delta_units = simulated_demand_7d - base_demand
-    pct_change = round(((simulated_demand_7d - base_demand) / (base_demand + 1e-4)) * 100, 1)
+    pct_change = round(((simulated_demand_7d - base_demand) / max(1, base_demand)) * 100, 1)
 
-    new_unit_price = prod.unit_price * (1.0 + (req.price_change_pct / 100.0)) if prod else 100.0
-    projected_revenue = round(simulated_demand_7d * new_unit_price, 2)
+    effective_unit_price = (prod.unit_price if prod else 100.0) * (1.0 + (req.price_change_pct / 100.0)) * (1.0 - max(0.0, req.discount_pct) / 100.0)
+    projected_revenue = round(simulated_demand_7d * effective_unit_price, 2)
     base_revenue = round(base_demand * (prod.unit_price if prod else 100.0), 2)
     revenue_delta = round(projected_revenue - base_revenue, 2)
 
     return {
         "product_id": req.product_id,
         "product_name": prod.name if prod else req.product_id,
+        "warehouse_id": prod.warehouse_id if prod else "all",
         "base_demand_7d": base_demand,
         "simulated_demand_7d": simulated_demand_7d,
         "demand_delta_units": delta_units,

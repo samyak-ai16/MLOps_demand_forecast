@@ -137,13 +137,18 @@ The FastAPI documentation (Swagger UI) will be accessible at: `http://localhost:
 
 | Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///app/data/app.db` | SQLite path/URL for persistent facilities, products, sales, routes, and datasets |
+| `DATABASE_URL` | `sqlite:///app/data/app.db` | SQLite path/URL for persistent facilities, products, sales, routes, and datasets. In Docker Compose, `/app/app/data` is mounted to the named volume `demandflow_app_data` so data survives container rebuilds. |
+| `MLRUNS_DIR` | `backend/mlruns` | MLflow & model registry SQLite/artifact directory (mounted to `demandflow_mlruns` in Docker Compose). |
 | `CSV_CONNECTOR_DIR` | `app/data/connector_drop` | Directory read by `CsvFolderConnector` (`facilities.csv` + `sales*.csv`) |
 | `CONNECTOR_SQL_DSN` | *(unset)* | Source SQL DSN for `SqlConnector` |
 | `CONNECTOR_FACILITIES_QUERY` | `SELECT * FROM facilities` | SQL query used by `SqlConnector.fetch_facilities()` |
 | `CONNECTOR_SALES_QUERY` | `SELECT * FROM daily_sales` | SQL query used by `SqlConnector.fetch_sales()` |
 | `CONNECTOR_SYNC_INTERVAL_MIN` | `0` | Optional APScheduler sync interval in minutes (`0` = manual trigger only) |
 | `CONNECTOR_SYNC_TYPE` | `csv_folder` | Connector invoked by periodic sync |
+| `SHOPIFY_SHOP_DOMAIN` | *(unset)* | Shopify store domain (e.g. `my-store.myshopify.com`) for `ShopifyConnector` |
+| `SHOPIFY_ACCESS_TOKEN` | *(unset)* | Shopify Admin API token for `locations.json` and `orders.json` sync |
+| `SHOPIFY_API_VERSION` | `2024-10` | Shopify Admin REST API version |
+| `SHOPIFY_DEFAULT_HUB_ID` | *(unset)* | Optional `parent_hub_id` assigned to synced Shopify store locations |
 | `VITE_API_BASE_URL` | `http://localhost:8000` | Backend base URL used by the React frontend |
 
 ### 5. Dataset Upload Column Spec (`POST /api/datasets/upload`)

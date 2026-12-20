@@ -428,6 +428,93 @@ export interface AlertItem {
   action_url?: string;
 }
 
+export interface SalesSeriesPoint {
+  label: string;
+  sales: number;
+  revenue: number;
+}
+
+export interface CategoryPerformanceItem {
+  category: string;
+  sales: number;
+  revenue: number;
+}
+
+export interface FacilityPerformanceItem {
+  warehouse_id: string;
+  facility_name: string;
+  facility_type: string;
+  sales: number;
+  revenue: number;
+}
+
+export interface TopProductSalesItem {
+  product_id: string;
+  name: string;
+  category: string;
+  units_sold: number;
+  revenue: number;
+  current_inventory: number;
+  demand_trend: string;
+}
+
+export interface YoYComparisonItem {
+  month: string;
+  this_year: number;
+  last_year: number;
+}
+
+export interface SalesAnalyticsResponse {
+  total_units: number;
+  total_revenue: number;
+  daily_avg_revenue: number;
+  monthly_sales: SalesSeriesPoint[];
+  daily_sales: SalesSeriesPoint[];
+  category_performance: CategoryPerformanceItem[];
+  facility_performance: FacilityPerformanceItem[];
+  top_products: TopProductSalesItem[];
+  yoy_comparison: YoYComparisonItem[];
+}
+
+export interface AnomalyItem {
+  id: string;
+  product_id: string;
+  product_name: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  facility_type: string;
+  type: "spike" | "drop" | "inventory" | "data_quality";
+  severity: "low" | "medium" | "high" | "critical";
+  description: string;
+  expected: number;
+  actual: number;
+  deviation: string;
+  date: string;
+}
+
+export interface SystemLogItem {
+  timestamp: string;
+  event: string;
+  service: string;
+  model: string;
+  version: string;
+  status: "success" | "info" | "warning" | "error";
+  message: string;
+}
+
+export interface WhatIfResponse {
+  product_id: string;
+  product_name: string;
+  warehouse_id: string;
+  base_demand_7d: number;
+  simulated_demand_7d: number;
+  demand_delta_units: number;
+  demand_pct_change: number;
+  projected_revenue: number;
+  revenue_delta: number;
+  risk_assessment: string;
+}
+
 async function parseErrorMessage(res: Response): Promise<string> {
   const raw = await res.text().catch(() => "");
   if (!raw) return `HTTP ${res.status} ${res.statusText}`;
@@ -541,11 +628,19 @@ export const api = {
   },
 
   // Products
-  getProducts: (params?: { warehouse_id?: string; category?: string; search?: string }) => {
+  getProducts: (params?: {
+    warehouse_id?: string;
+    category?: string;
+    search?: string;
+    facility_type?: string;
+  }) => {
     const query = new URLSearchParams();
     if (params?.warehouse_id) query.append("warehouse_id", params.warehouse_id);
     if (params?.category) query.append("category", params.category);
     if (params?.search) query.append("search", params.search);
+    if (params?.facility_type && params.facility_type !== "all") {
+      query.append("facility_type", params.facility_type);
+    }
     return apiFetch<ProductItem[]>(`/api/products?${query.toString()}`);
   },
 
@@ -555,8 +650,14 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
+  updateProduct: (id: string, data: Partial<ProductItem>) =>
+    apiFetch<ProductItem>(`/api/products/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+
   deleteProduct: (id: string) =>
-    apiFetch<{ success: boolean }>(`/api/products/${id}`, { method: "DELETE" }),
+    apiFetch<{ success: boolean }>(`/api/products/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // Datasets & Ingestion
   getDatasets: () => apiFetch<DatasetItem[]>("/api/datasets"),
@@ -637,6 +738,8 @@ export const api = {
     apiFetch<RegisteredModel>(`/api/models/${modelId}/deploy`, { method: "POST" }),
   rollbackModel: (modelId: string) =>
     apiFetch<RegisteredModel>(`/api/models/${modelId}/rollback`, { method: "POST" }),
+  archiveModel: (modelId: string) =>
+    apiFetch<RegisteredModel>(`/api/models/${modelId}/archive`, { method: "POST" }),
 
   // Experiments
   getExperiments: () => apiFetch<ExperimentRun[]>("/api/experiments"),
@@ -652,18 +755,61 @@ export const api = {
   // Monitoring
   getMonitoring: () => apiFetch<MonitoringOverview>("/api/monitoring"),
 
-  // Alerts
+  // Alerts, Analytics, Anomalies, Logs
   getAlerts: () => apiFetch<AlertItem[]>("/api/alerts"),
+
+  getSalesAnalytics: (params?: {
+    company_id?: string;
+    warehouse_id?: string;
+    facility_type?: string;
+    days?: number;
+  }) => {
+    const query = new URLSearchParams();
+    if (params?.company_id) query.append("company_id", params.company_id);
+    if (params?.warehouse_id && params.warehouse_id !== "all") {
+      query.append("warehouse_id", params.warehouse_id);
+    }
+    if (params?.facility_type && params.facility_type !== "all") {
+      query.append("facility_type", params.facility_type);
+    }
+    if (params?.days !== undefined) query.append("days", String(params.days));
+    const qs = query.toString();
+    return apiFetch<SalesAnalyticsResponse>(`/api/analytics/sales${qs ? `?${qs}` : ""}`);
+  },
+
+  getAnomalies: (params?: {
+    company_id?: string;
+    warehouse_id?: string;
+    facility_type?: string;
+  }) => {
+    const query = new URLSearchParams();
+    if (params?.company_id) query.append("company_id", params.company_id);
+    if (params?.warehouse_id && params.warehouse_id !== "all") {
+      query.append("warehouse_id", params.warehouse_id);
+    }
+    if (params?.facility_type && params.facility_type !== "all") {
+      query.append("facility_type", params.facility_type);
+    }
+    const qs = query.toString();
+    return apiFetch<AnomalyItem[]>(`/api/anomalies${qs ? `?${qs}` : ""}`);
+  },
+
+  getLogs: (status?: string) => {
+    const qs = status && status !== "all" ? `?status=${encodeURIComponent(status)}` : "";
+    return apiFetch<SystemLogItem[]>(`/api/logs${qs}`);
+  },
 
   // What-If
   simulateWhatIf: (req: {
     product_id: string;
     price_change_pct: number;
+    discount_pct?: number;
     marketing_boost_pct: number;
+    promotion?: boolean;
     holiday_season: boolean;
     supply_delay_days: number;
   }) =>
-    apiFetch<Record<string, unknown>>("/api/whatif", {
+    apiFetch<WhatIfResponse>("/api/whatif", {
       method: "POST",
       body: JSON.stringify(req),
     }),
