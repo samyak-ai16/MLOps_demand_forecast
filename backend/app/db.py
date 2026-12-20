@@ -26,7 +26,11 @@ from .models.schemas import (
 logger = logging.getLogger("demandflow.db")
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_DB_PATH = os.path.join(APP_DIR, "data", "app.db")
+DEFAULT_DB_PATH = (
+    "/tmp/demandflow_data/app.db"
+    if os.environ.get("VERCEL")
+    else os.path.join(APP_DIR, "data", "app.db")
+)
 MIGRATIONS_DIR = os.path.join(APP_DIR, "migrations")
 
 

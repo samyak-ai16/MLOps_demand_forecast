@@ -312,8 +312,11 @@ def seed_database(db: AppDatabase, reset: bool = False) -> bool:
     db.upsert_sales_records(records, mode="replace")
 
     sales_df = pd.DataFrame(records)
-    os.makedirs(APP_DATA_DIR, exist_ok=True)
-    sales_df.to_csv(os.path.join(APP_DATA_DIR, "abc_historical_daily_sales.csv"), index=False)
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        sales_df.to_csv(os.path.join(APP_DATA_DIR, "abc_historical_daily_sales.csv"), index=False)
+    except OSError as exc:
+        logger.warning("Skipping CSV snapshot write (%s); SQLite seed succeeded.", exc)
 
     validation_report = validate_sales_dataframe(sales_df)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

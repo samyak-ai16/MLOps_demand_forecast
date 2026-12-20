@@ -5,12 +5,22 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-import lightgbm as lgb
+try:
+    import lightgbm as lgb
+except ImportError:
+    lgb = None  # type: ignore[assignment]
+
 import numpy as np
-import optuna
+
+try:
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+except ImportError:
+    optuna = None  # type: ignore[assignment]
+
 import pandas as pd
 from scipy.optimize import nnls
-from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.ensemble import GradientBoostingRegressor, HistGradientBoostingRegressor, RandomForestRegressor
 
 from ..models.schemas import BacktestSummary, ForecastMetrics, ForecastPoint
 from .ml_evaluation import (
@@ -23,8 +33,6 @@ from .ml_evaluation import (
     split_conformal_quantile,
 )
 from .ml_features import FEATURE_COLUMNS, build_single_step_features
-
-optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 BASELINE_MODELS = ("naive", "seasonal_naive", "moving_average_7")
 ML_MODELS = ("random_forest", "gradient_boosting", "lightgbm")
@@ -81,16 +89,25 @@ def _make_estimator(model_key: str, params: dict[str, Any] | None = None) -> Any
             random_state=42,
         )
     if model_key == "lightgbm":
-        return lgb.LGBMRegressor(
-            n_estimators=int(p.get("n_estimators", 150)),
+        if lgb is not None:
+            return lgb.LGBMRegressor(
+                n_estimators=int(p.get("n_estimators", 150)),
+                learning_rate=float(p.get("learning_rate", 0.06)),
+                num_leaves=int(p.get("num_leaves", 31)),
+                max_depth=int(p.get("max_depth", 6)),
+                min_child_samples=int(p.get("min_child_samples", 10)),
+                subsample=float(p.get("subsample", 0.85)),
+                random_state=42,
+                n_jobs=1,
+                verbose=-1,
+            )
+        return HistGradientBoostingRegressor(
+            max_iter=int(p.get("n_estimators", 150)),
             learning_rate=float(p.get("learning_rate", 0.06)),
-            num_leaves=int(p.get("num_leaves", 31)),
+            max_leaf_nodes=int(p.get("num_leaves", 31)),
             max_depth=int(p.get("max_depth", 6)),
-            min_child_samples=int(p.get("min_child_samples", 10)),
-            subsample=float(p.get("subsample", 0.85)),
+            min_samples_leaf=int(p.get("min_child_samples", 10)),
             random_state=42,
-            n_jobs=1,
-            verbose=-1,
         )
     raise ValueError(f"Unknown ML estimator key: {model_key}")
 
@@ -102,7 +119,7 @@ def tune_hyperparameters(
     horizon_days: int = 14,
 ) -> dict[str, Any]:
     """Optional Optuna hyperparameter search using chronological TimeSeriesSplit WAPE objective."""
-    if model_key not in ML_MODELS:
+    if model_key not in ML_MODELS or optuna is None:
         return {}
 
     tscv = build_timeseries_splitter(len(featured_df), n_splits=4, horizon_days=horizon_days)

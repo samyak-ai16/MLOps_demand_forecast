@@ -2,39 +2,51 @@
 
 
 import pandas as pd
-import pandera.pandas as pa
-from pandera.errors import SchemaError, SchemaErrors
+
+try:
+    import pandera.pandas as pa
+    from pandera.errors import SchemaError, SchemaErrors
+    _HAS_PANDERA = True
+except ImportError:
+    pa = None  # type: ignore[assignment]
+    SchemaError = Exception  # type: ignore[misc,assignment]
+    SchemaErrors = Exception  # type: ignore[misc,assignment]
+    _HAS_PANDERA = False
 
 from ..models.schemas import DatasetValidationReport
 
 CORE_REQUIRED_COLUMNS = ["date", "product_id", "units_sold"]
 
-SALES_SCHEMA = pa.DataFrameSchema(
-    columns={
-        "date": pa.Column(pa.DateTime, coerce=True, nullable=False),
-        "product_id": pa.Column(str, coerce=True, nullable=False, checks=pa.Check.str_length(min_value=1)),
-        "units_sold": pa.Column(
-            float,
-            coerce=True,
-            nullable=False,
-            checks=pa.Check.greater_than_or_equal_to(0),
-        ),
-        "unit_price": pa.Column(
-            float, coerce=True, nullable=True, required=False, checks=pa.Check.greater_than_or_equal_to(0)
-        ),
-        "discount": pa.Column(
-            float,
-            coerce=True,
-            nullable=True,
-            required=False,
-            checks=pa.Check.in_range(0.0, 1.0),
-        ),
-        "inventory_level": pa.Column(
-            float, coerce=True, nullable=True, required=False, checks=pa.Check.greater_than_or_equal_to(0)
-        ),
-    },
-    strict=False,
-    coerce=True,
+SALES_SCHEMA = (
+    pa.DataFrameSchema(
+        columns={
+            "date": pa.Column(pa.DateTime, coerce=True, nullable=False),
+            "product_id": pa.Column(str, coerce=True, nullable=False, checks=pa.Check.str_length(min_value=1)),
+            "units_sold": pa.Column(
+                float,
+                coerce=True,
+                nullable=False,
+                checks=pa.Check.greater_than_or_equal_to(0),
+            ),
+            "unit_price": pa.Column(
+                float, coerce=True, nullable=True, required=False, checks=pa.Check.greater_than_or_equal_to(0)
+            ),
+            "discount": pa.Column(
+                float,
+                coerce=True,
+                nullable=True,
+                required=False,
+                checks=pa.Check.in_range(0.0, 1.0),
+            ),
+            "inventory_level": pa.Column(
+                float, coerce=True, nullable=True, required=False, checks=pa.Check.greater_than_or_equal_to(0)
+            ),
+        },
+        strict=False,
+        coerce=True,
+    )
+    if _HAS_PANDERA
+    else None
 )
 
 
@@ -108,15 +120,16 @@ def validate_sales_dataframe(df: pd.DataFrame) -> DatasetValidationReport:
         invalid_row_indices.update(df.index[dup_mask].tolist())
         issues.append(f"Detected {duplicate_rows} duplicate key records ({', '.join(key_cols) or 'full row'}).")
 
-    # Pandera schema verification (lazy=True collects all violations)
-    try:
-        SALES_SCHEMA.validate(df, lazy=True)
-    except (SchemaErrors, SchemaError) as exc:
-        if isinstance(exc, SchemaErrors) and hasattr(exc, "failure_cases"):
-            n_cases = len(exc.failure_cases)
-            issues.append(f"Pandera schema detected {n_cases} constraint violation(s).")
-        else:
-            issues.append(f"Pandera schema validation issue: {exc}")
+    # Pandera schema verification (lazy=True collects all violations) when available
+    if SALES_SCHEMA is not None:
+        try:
+            SALES_SCHEMA.validate(df, lazy=True)
+        except (SchemaErrors, SchemaError) as exc:
+            if isinstance(exc, SchemaErrors) and hasattr(exc, "failure_cases"):
+                n_cases = len(exc.failure_cases)
+                issues.append(f"Pandera schema detected {n_cases} constraint violation(s).")
+            else:
+                issues.append(f"Pandera schema validation issue: {exc}")
 
     # Date continuity / gap check across the global series span
     valid_dates = parsed_dates.dropna().dt.normalize().drop_duplicates().sort_values()

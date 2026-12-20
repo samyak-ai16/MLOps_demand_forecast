@@ -9,8 +9,16 @@ from datetime import datetime
 from typing import Any
 
 import joblib
-import mlflow
-from apscheduler.schedulers.background import BackgroundScheduler
+
+try:
+    import mlflow
+except ImportError:
+    mlflow = None  # type: ignore[assignment]
+
+try:
+    from apscheduler.schedulers.background import BackgroundScheduler
+except ImportError:
+    BackgroundScheduler = None  # type: ignore[assignment,misc]
 
 from ..models.schemas import (
     AlertCategory,
@@ -38,7 +46,7 @@ from .mlops_store import MLOpsSQLiteStore
 logger = logging.getLogger("demandflow.mlops")
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DEFAULT_MLRUNS_DIR = os.path.join(BACKEND_DIR, "mlruns")
+DEFAULT_MLRUNS_DIR = "/tmp/demandflow_mlruns" if os.environ.get("VERCEL") else os.path.join(BACKEND_DIR, "mlruns")
 
 
 def _compute_df_hash(df) -> str:
@@ -99,11 +107,12 @@ class MLOpsService:
 
         default_mlflow_db = os.path.join(self.mlruns_dir, "mlflow.db").replace("\\", "/")
         self.mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", f"sqlite:///{default_mlflow_db}")
-        mlflow.set_tracking_uri(self.mlflow_uri)
-        try:
-            mlflow.set_experiment("demand_forecast_mlops")
-        except Exception as exc:
-            logger.warning("Failed to set MLflow experiment (%s); continuing with SQLite registry.", exc)
+        if mlflow is not None:
+            mlflow.set_tracking_uri(self.mlflow_uri)
+            try:
+                mlflow.set_experiment("demand_forecast_mlops")
+            except Exception as exc:
+                logger.warning("Failed to set MLflow experiment (%s); continuing with SQLite registry.", exc)
 
         db_path = os.environ.get("MLOPS_DB_PATH", os.path.join(self.mlruns_dir, "demandflow_mlops.db"))
         self.store = MLOpsSQLiteStore(db_path=db_path)
@@ -523,27 +532,28 @@ class MLOpsService:
         for k, v in art.hyperparameters.items():
             clean_params[f"hp_{k}"] = str(v)[:200]
 
-        try:
-            with mlflow.start_run(run_name=f"{m_key}_{version_tag}") as active_run:
-                run_id = active_run.info.run_id
-                mlflow.log_params(clean_params)
-                mlflow.log_metrics(
-                    {
-                        "holdout_wape": art.holdout_metrics.wape,
-                        "holdout_mae": art.holdout_metrics.mae,
-                        "holdout_rmse": art.holdout_metrics.rmse,
-                        "holdout_mape": art.holdout_metrics.mape,
-                        "holdout_r2": art.holdout_metrics.r2,
-                        "cv_wape_mean": art.backtest_summary.wape_mean,
-                        "cv_wape_std": art.backtest_summary.wape_std,
-                        "skill_score": art.backtest_summary.skill_score_vs_seasonal_naive,
-                        "empirical_coverage_90": art.backtest_summary.empirical_coverage_90,
-                    }
-                )
-                mlflow.log_artifact(artifact_path)
-                mlflow_artifact_uri = active_run.info.artifact_uri
-        except Exception as exc:
-            logger.warning("MLflow logging failed (%s); mirrored run %s to SQLite.", exc, run_id)
+        if mlflow is not None:
+            try:
+                with mlflow.start_run(run_name=f"{m_key}_{version_tag}") as active_run:
+                    run_id = active_run.info.run_id
+                    mlflow.log_params(clean_params)
+                    mlflow.log_metrics(
+                        {
+                            "holdout_wape": art.holdout_metrics.wape,
+                            "holdout_mae": art.holdout_metrics.mae,
+                            "holdout_rmse": art.holdout_metrics.rmse,
+                            "holdout_mape": art.holdout_metrics.mape,
+                            "holdout_r2": art.holdout_metrics.r2,
+                            "cv_wape_mean": art.backtest_summary.wape_mean,
+                            "cv_wape_std": art.backtest_summary.wape_std,
+                            "skill_score": art.backtest_summary.skill_score_vs_seasonal_naive,
+                            "empirical_coverage_90": art.backtest_summary.empirical_coverage_90,
+                        }
+                    )
+                    mlflow.log_artifact(artifact_path)
+                    mlflow_artifact_uri = active_run.info.artifact_uri
+            except Exception as exc:
+                logger.warning("MLflow logging failed (%s); mirrored run %s to SQLite.", exc, run_id)
 
         exp = ExperimentRun(
             run_id=run_id,
@@ -739,8 +749,8 @@ class MLOpsService:
     # ---------- APScheduler ----------
     def start_scheduler(self) -> None:
         enabled = os.environ.get("ENABLE_SCHEDULER", "false").lower() == "true"
-        if not enabled:
-            logger.info("Nightly retraining scheduler disabled (ENABLE_SCHEDULER != true).")
+        if not enabled or BackgroundScheduler is None:
+            logger.info("Nightly retraining scheduler disabled.")
             return
         if self.scheduler is not None and self.scheduler.running:
             return
