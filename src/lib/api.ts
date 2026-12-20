@@ -1,5 +1,5 @@
 // DemandFlow AI - Central API Client
-// Connects to Python FastAPI backend with resilient failover & observable offline/demo state
+// Connects to Python FastAPI backend with observable offline/error state
 import { useSyncExternalStore } from "react";
 
 export const API_BASE = (import.meta.env.VITE_API_BASE_URL as string) || "http://localhost:8000";
@@ -49,17 +49,99 @@ export interface Company {
   status: string;
 }
 
+export type FacilityType = "hub" | "store" | "warehouse";
+export type RouteStatus = "active" | "inactive" | "delayed";
+
 export interface Warehouse {
   id: string;
   company_id: string;
   name: string;
+  facility_type: FacilityType;
+  parent_hub_id?: string | null;
   city: string;
   state: string;
   country: string;
+  latitude?: number | null;
+  longitude?: number | null;
   capacity_sqft: number;
   current_utilization_pct: number;
   manager: string;
   status: string;
+  needs_review?: boolean;
+}
+
+export interface WarehouseFilters {
+  company_id?: string;
+  facility_type?: FacilityType | "all";
+  parent_hub_id?: string;
+}
+
+export interface WarehouseCreateInput {
+  id?: string;
+  company_id?: string;
+  name: string;
+  facility_type: FacilityType;
+  parent_hub_id?: string | null;
+  city: string;
+  state: string;
+  country?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  capacity_sqft: number;
+  current_utilization_pct?: number;
+  manager: string;
+  status?: string;
+}
+
+export type WarehouseUpdateInput = Partial<Omit<WarehouseCreateInput, "id" | "company_id">> & {
+  needs_review?: boolean;
+};
+
+export interface SupplyRoute {
+  route_id: string;
+  source_id: string;
+  target_id: string;
+  lead_time_days: number;
+  status: RouteStatus;
+}
+
+export interface SupplyRouteCreateInput {
+  route_id?: string;
+  source_id: string;
+  target_id: string;
+  lead_time_days: number;
+  status?: RouteStatus;
+}
+
+export interface NetworkNode {
+  id: string;
+  name: string;
+  facility_type: string;
+  parent_hub_id?: string | null;
+  city?: string | null;
+  state?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  capacity_sqft: number;
+  utilization_pct: number;
+  throughput: string;
+  status: string;
+  lead_time_days: number;
+  inventory_units: number;
+  needs_review: boolean;
+}
+
+export interface NetworkConnection {
+  route_id: string;
+  source_id: string;
+  target_id: string;
+  lead_time_days: number;
+  status: RouteStatus;
+}
+
+export interface NetworkResponse {
+  nodes: NetworkNode[];
+  connections: NetworkConnection[];
 }
 
 export interface ProductItem {
@@ -80,6 +162,102 @@ export interface ProductItem {
   lead_time_days: number;
   demand_trend?: "up" | "down" | "stable";
   predicted_demand_7d?: number;
+}
+
+export interface DatasetValidationReport {
+  total_rows: number;
+  total_columns: number;
+  valid_rows: number;
+  invalid_rows: number;
+  missing_values_count: number;
+  duplicate_rows_count: number;
+  outliers_detected: number;
+  columns_detected: string[];
+  missing_columns: string[];
+  quality_score: number;
+  issues: string[];
+}
+
+export interface DatasetItem {
+  id: string;
+  name: string;
+  filename: string;
+  company_id: string;
+  warehouse_id: string;
+  source_type: string;
+  rows_count: number;
+  columns_count: number;
+  quality_score: number;
+  status: string;
+  uploaded_at: string;
+  last_updated: string;
+  validation_report?: DatasetValidationReport | null;
+}
+
+export interface ShortHistoryCombo {
+  warehouse_id: string;
+  product_id: string;
+  observations: number;
+  required_min: number;
+}
+
+export interface DatasetUploadSummary {
+  mode: "append" | "replace";
+  rows_received: number;
+  rows_inserted: number;
+  rows_updated: number;
+  rows_rejected: number;
+  rejection_reasons: string[];
+  applied_defaults: string[];
+  auto_created_facilities: string[];
+  unknown_warehouses: string[];
+  warnings: string[];
+  short_history_combos: ShortHistoryCombo[];
+}
+
+export interface DatasetUploadResponse {
+  success: boolean;
+  dataset: DatasetItem;
+  validation: DatasetValidationReport;
+  summary: DatasetUploadSummary;
+}
+
+export interface DatasetPreviewResponse {
+  dataset_id: string;
+  total_rows: number;
+  limit: number;
+  offset: number;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+}
+
+export interface ConnectorInfo {
+  connector_type: string;
+  name: string;
+  configured: boolean;
+  description: string;
+}
+
+export interface ConnectorSyncRequest {
+  connector_type: "csv_folder" | "sql" | "shopify" | "sap" | "netsuite" | "square";
+  since?: string;
+  mode?: "append" | "replace";
+  auto_create_facilities?: boolean;
+  dsn?: string;
+  folder_path?: string;
+}
+
+export interface ConnectorSyncResponse {
+  success: boolean;
+  connector_type: string;
+  facilities_upserted: number;
+  sales_received: number;
+  sales_inserted: number;
+  sales_updated: number;
+  sales_rejected: number;
+  warnings: string[];
+  short_history_combos: ShortHistoryCombo[];
+  synced_at: string;
 }
 
 export interface InventoryRecommendation {
@@ -178,6 +356,7 @@ export interface PipelineStageLog {
   status: string;
   duration_sec: number;
   logs: string[];
+  metrics?: Record<string, unknown> | null;
 }
 
 export interface PipelineRun {
@@ -191,6 +370,16 @@ export interface PipelineRun {
   triggered_by: string;
 }
 
+export interface FeatureDriftDetail {
+  feature: string;
+  ks_statistic?: number;
+  p_value: number;
+  status: string;
+  drift: boolean;
+  baseline_mean?: number;
+  current_mean?: number;
+}
+
 export interface MonitoringOverview {
   timestamp: string;
   model_id: string;
@@ -201,7 +390,7 @@ export interface MonitoringOverview {
   data_freshness_hours: number;
   data_drift_score: number;
   drift_detected: boolean;
-  feature_drift_details: Array<{ feature: string; p_value: number; status: string; drift: boolean }>;
+  feature_drift_details: FeatureDriftDetail[];
   prediction_drift_detected: boolean;
   current_mae: number;
   baseline_mae: number;
@@ -239,97 +428,52 @@ export interface AlertItem {
   action_url?: string;
 }
 
-// Built-in Demo Data Cache (for fast offline responsiveness)
-const DEFAULT_COMPANIES: Company[] = [
-  {
-    id: "comp_abc",
-    name: "ABC Retail Distribution",
-    industry: "Omnichannel Retail & FMCG Supply Chain",
-    currency: "INR",
-    status: "active",
-  },
-];
+async function parseErrorMessage(res: Response): Promise<string> {
+  const raw = await res.text().catch(() => "");
+  if (!raw) return `HTTP ${res.status} ${res.statusText}`;
+  try {
+    const parsed = JSON.parse(raw) as { detail?: unknown; message?: unknown };
+    if (typeof parsed.detail === "string") return parsed.detail;
+    if (typeof parsed.message === "string") return parsed.message;
+  } catch {
+    // Plain text response
+  }
+  return raw;
+}
 
-const DEFAULT_WAREHOUSES: Warehouse[] = [
-  {
-    id: "wh_nagpur",
-    company_id: "comp_abc",
-    name: "Nagpur Central Logistics Hub",
-    city: "Nagpur",
-    state: "Maharashtra",
-    country: "India",
-    capacity_sqft: 150000,
-    current_utilization_pct: 78.4,
-    manager: "Rajesh Deshmukh",
-    status: "operational",
-  },
-  {
-    id: "wh_pune",
-    company_id: "comp_abc",
-    name: "Pune High-Tech Distribution Center",
-    city: "Pune",
-    state: "Maharashtra",
-    country: "India",
-    capacity_sqft: 120000,
-    current_utilization_pct: 84.2,
-    manager: "Pooja Kulkarni",
-    status: "operational",
-  },
-  {
-    id: "wh_mumbai",
-    company_id: "comp_abc",
-    name: "Mumbai Harbor Fulfillment Port",
-    city: "Mumbai",
-    state: "Maharashtra",
-    country: "India",
-    capacity_sqft: 200000,
-    current_utilization_pct: 91.0,
-    manager: "Amitabh Verma",
-    status: "operational",
-  },
-  {
-    id: "wh_nashik",
-    company_id: "comp_abc",
-    name: "Nashik Agro & Retail Facility",
-    city: "Nashik",
-    state: "Maharashtra",
-    country: "India",
-    capacity_sqft: 85000,
-    current_utilization_pct: 64.5,
-    manager: "Sunil Shinde",
-    status: "operational",
-  },
-];
-
-// Fallback fetch wrapper with observable backend offline/demo status
 async function apiFetch<T>(endpoint: string, options?: RequestInit, fallbackData?: T): Promise<T> {
+  const isMutation = Boolean(options?.method && options.method.toUpperCase() !== "GET");
+  const isFormData = typeof FormData !== "undefined" && options?.body instanceof FormData;
+  const headers: Record<string, string> = isFormData
+    ? { ...(options?.headers as Record<string, string> | undefined) }
+    : {
+        "Content-Type": "application/json",
+        ...(options?.headers as Record<string, string> | undefined),
+      };
+
   try {
     const res = await fetch(`${API_BASE}${endpoint}`, {
       ...options,
-      headers: {
-        "Content-Type": "application/json",
-        ...(options?.headers || {}),
-      },
+      headers,
     });
     if (!res.ok) {
-      const errorText = await res.text().catch(() => res.statusText);
-      const err = new Error(`API error ${res.status}: ${errorText || res.statusText}`);
+      const detail = await parseErrorMessage(res);
+      const err = new Error(detail);
       if (res.status >= 500) {
-        updateBackendStatus(true, err.message);
+        updateBackendStatus(true, detail);
       }
       throw err;
     }
-    const data = await res.json();
+    const data = (await res.json()) as T;
     updateBackendStatus(false, null);
     return data;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[DemandFlow API] Request failed for ${endpoint}:`, err);
-    // Network / CORS / 5xx errors indicate backend is unreachable or degraded
-    if (!(err instanceof Error && /^API error 4\d\d:/.test(err.message))) {
+    if (err instanceof TypeError || /failed to fetch|network/i.test(message)) {
       updateBackendStatus(true, message);
     }
-    if (fallbackData !== undefined) {
+    if (!isMutation && fallbackData !== undefined) {
       return fallbackData;
     }
     throw err;
@@ -341,15 +485,60 @@ export const api = {
   checkHealth: () => apiFetch<{ status: string }>("/health", undefined, { status: "offline_fallback" }),
 
   // Companies
-  getCompanies: () => apiFetch<Company[]>("/api/companies", undefined, DEFAULT_COMPANIES),
+  getCompanies: () => apiFetch<Company[]>("/api/companies"),
 
-  // Warehouses
-  getWarehouses: (companyId?: string) =>
-    apiFetch<Warehouse[]>(
-      companyId ? `/api/warehouses?company_id=${companyId}` : "/api/warehouses",
-      undefined,
-      DEFAULT_WAREHOUSES
+  // Warehouses / Hubs / Stores
+  getWarehouses: (filters?: string | WarehouseFilters) => {
+    const query = new URLSearchParams();
+    if (typeof filters === "string") {
+      if (filters) query.append("company_id", filters);
+    } else if (filters) {
+      if (filters.company_id) query.append("company_id", filters.company_id);
+      if (filters.facility_type && filters.facility_type !== "all") {
+        query.append("facility_type", filters.facility_type);
+      }
+      if (filters.parent_hub_id) query.append("parent_hub_id", filters.parent_hub_id);
+    }
+    const qs = query.toString();
+    return apiFetch<Warehouse[]>(qs ? `/api/warehouses?${qs}` : "/api/warehouses");
+  },
+
+  createWarehouse: (data: WarehouseCreateInput) =>
+    apiFetch<Warehouse>("/api/warehouses", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  updateWarehouse: (id: string, data: WarehouseUpdateInput) =>
+    apiFetch<Warehouse>(`/api/warehouses/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+
+  deleteWarehouse: (id: string, force = false) =>
+    apiFetch<{ success: boolean; message: string }>(
+      `/api/warehouses/${encodeURIComponent(id)}${force ? "?force=true" : ""}`,
+      { method: "DELETE" }
     ),
+
+  // Supply Routes & Network
+  getRoutes: () => apiFetch<SupplyRoute[]>("/api/routes"),
+
+  createRoute: (data: SupplyRouteCreateInput) =>
+    apiFetch<SupplyRoute>("/api/routes", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  deleteRoute: (routeId: string) =>
+    apiFetch<{ success: boolean }>(`/api/routes/${encodeURIComponent(routeId)}`, {
+      method: "DELETE",
+    }),
+
+  getNetwork: (companyId?: string) => {
+    const qs = companyId ? `?company_id=${encodeURIComponent(companyId)}` : "";
+    return apiFetch<NetworkResponse>(`/api/network${qs}`);
+  },
 
   // Products
   getProducts: (params?: { warehouse_id?: string; category?: string; search?: string }) => {
@@ -368,6 +557,55 @@ export const api = {
 
   deleteProduct: (id: string) =>
     apiFetch<{ success: boolean }>(`/api/products/${id}`, { method: "DELETE" }),
+
+  // Datasets & Ingestion
+  getDatasets: () => apiFetch<DatasetItem[]>("/api/datasets"),
+
+  getDatasetPreview: (
+    datasetId: string,
+    params?: { search?: string; limit?: number; offset?: number }
+  ) => {
+    const query = new URLSearchParams();
+    if (params?.search) query.append("search", params.search);
+    if (params?.limit !== undefined) query.append("limit", String(params.limit));
+    if (params?.offset !== undefined) query.append("offset", String(params.offset));
+    const qs = query.toString();
+    return apiFetch<DatasetPreviewResponse>(
+      `/api/datasets/${encodeURIComponent(datasetId)}/preview${qs ? `?${qs}` : ""}`
+    );
+  },
+
+  uploadDataset: (params: {
+    file: File;
+    name?: string;
+    company_id?: string;
+    warehouse_id?: string;
+    mode?: "append" | "replace";
+    auto_create_facilities?: boolean;
+  }) => {
+    const form = new FormData();
+    form.append("file", params.file);
+    form.append("name", params.name || params.file.name);
+    form.append("company_id", params.company_id || "comp_abc");
+    form.append("warehouse_id", params.warehouse_id || "all");
+    const query = new URLSearchParams({
+      mode: params.mode || "append",
+      auto_create_facilities: String(params.auto_create_facilities ?? true),
+    });
+    return apiFetch<DatasetUploadResponse>(`/api/datasets/upload?${query.toString()}`, {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  // Connectors
+  getConnectors: () => apiFetch<ConnectorInfo[]>("/api/connectors"),
+
+  triggerSync: (req: ConnectorSyncRequest) =>
+    apiFetch<ConnectorSyncResponse>("/api/connectors/sync", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
 
   // Inventory Recommendations
   getInventoryRecommendations: (params?: { warehouse_id?: string; category?: string }) => {
@@ -405,10 +643,10 @@ export const api = {
 
   // Pipelines
   getPipelines: () => apiFetch<PipelineRun[]>("/api/pipelines"),
-  runPipeline: (pipelineName?: string) =>
+  runPipeline: (pipelineName?: string, enableTuning = false) =>
     apiFetch<PipelineRun>("/api/pipelines/run", {
       method: "POST",
-      body: JSON.stringify({ pipeline_name: pipelineName }),
+      body: JSON.stringify({ pipeline_name: pipelineName, enable_tuning: enableTuning }),
     }),
 
   // Monitoring

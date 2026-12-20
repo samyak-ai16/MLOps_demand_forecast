@@ -1,288 +1,666 @@
-import os
-from datetime import datetime, timedelta
+"""Persistent data service backed by AppDatabase (SQLite) with cached sales_df for ML & inventory."""
 
-import numpy as np
+from __future__ import annotations
+
+import logging
+import os
+import uuid
+from datetime import datetime
+from typing import Any, Literal
+
 import pandas as pd
 
+from ..db import AppDatabase, ConflictError, NotFoundError, ValidationError
 from ..models.schemas import (
     CompanyBase,
+    CompanyCreate,
     DatasetItem,
-    DatasetValidationReport,
+    DatasetPreviewResponse,
+    DatasetUploadResponse,
+    DatasetUploadSummary,
+    NetworkConnection,
+    NetworkNode,
+    NetworkResponse,
     ProductBase,
+    ProductCreate,
+    ShortHistoryCombo,
+    SupplyRouteBase,
+    SupplyRouteCreate,
+    SupplyRouteUpdate,
     WarehouseBase,
+    WarehouseCreate,
+    WarehouseUpdate,
 )
+from ..seed import seed_database
+from .data_validation import validate_sales_dataframe
 from .holidays import is_indian_holiday
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-os.makedirs(DATA_DIR, exist_ok=True)
+logger = logging.getLogger("demandflow.data_service")
+
+MIN_FORECAST_OBSERVATIONS = 60
+
 
 class DataService:
     _instance = None
 
-    def __new__(cls):
+    def __new__(cls, database_url: str | None = None):
+        if database_url is not None:
+            inst = super().__new__(cls)
+            inst.initialized = False
+            return inst
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             cls._instance.initialized = False
         return cls._instance
 
-    def __init__(self):
-        if self.initialized:
+    def __init__(self, database_url: str | None = None):
+        if getattr(self, "initialized", False):
             return
+        self.db = AppDatabase(database_url=database_url)
         self.companies: dict[str, CompanyBase] = {}
         self.warehouses: dict[str, WarehouseBase] = {}
         self.products: dict[str, ProductBase] = {}
-        self.sales_df: pd.DataFrame = pd.DataFrame()
+        self.routes: dict[str, SupplyRouteBase] = {}
         self.datasets: list[DatasetItem] = []
-        self._initialize_demo_data()
+        self.sales_df: pd.DataFrame = pd.DataFrame()
+
+        if self.db.is_empty():
+            seed_database(self.db, reset=False)
+
+        self.refresh_cache()
         self.initialized = True
 
-    def _initialize_demo_data(self):
-        # 1. Company: ABC Retail Distribution
-        company = CompanyBase(
-            id="comp_abc",
-            name="ABC Retail Distribution",
-            industry="Omnichannel Retail & FMCG Supply Chain",
-            currency="INR",
-            status="active"
+    def reconfigure(self, database_url: str | None = None, seed_if_empty: bool = True) -> None:
+        """Re-bind the service to a different database (primarily for tests/CLI)."""
+        self.db = AppDatabase(database_url=database_url)
+        if seed_if_empty and self.db.is_empty():
+            seed_database(self.db, reset=False)
+        self.refresh_cache()
+
+    def refresh_cache(self) -> None:
+        self.companies = {c.id: c for c in self.db.list_companies()}
+        self.warehouses = {w.id: w for w in self.db.list_facilities()}
+        self.products = {p.id: p for p in self.db.list_products()}
+        self.routes = {r.route_id: r for r in self.db.list_routes()}
+        self.datasets = self.db.list_datasets()
+        self.sales_df = self.db.load_sales_dataframe()
+
+    def reset_demo_data(self) -> None:
+        seed_database(self.db, reset=True)
+        self.refresh_cache()
+
+    # ---------- Companies ----------
+    def list_companies(self) -> list[CompanyBase]:
+        return self.db.list_companies()
+
+    def create_company(self, item: CompanyCreate) -> CompanyBase:
+        cid = f"comp_{uuid.uuid4().hex[:6]}"
+        comp = CompanyBase(
+            id=cid,
+            name=item.name,
+            industry=item.industry or "Retail & Distribution",
+            currency=item.currency or "INR",
+            status="active",
         )
-        self.companies[company.id] = company
+        created = self.db.create_company(comp)
+        self.refresh_cache()
+        return created
 
-        # 2. Demonstration Warehouses in Maharashtra, India
-        wh_data = [
-            ("wh_nagpur", "Nagpur Central Logistics Hub", "Nagpur", "Maharashtra", 150000, 78.4, "Rajesh Deshmukh"),
-            ("wh_pune", "Pune High-Tech Distribution Center", "Pune", "Maharashtra", 120000, 84.2, "Pooja Kulkarni"),
-            ("wh_mumbai", "Mumbai Harbor Fulfillment Port", "Mumbai", "Maharashtra", 200000, 91.0, "Amitabh Verma"),
-            ("wh_nashik", "Nashik Agro & Retail Facility", "Nashik", "Maharashtra", 85000, 64.5, "Sunil Shinde"),
+    # ---------- Facilities (Warehouses / Hubs / Stores) ----------
+    def list_warehouses(
+        self,
+        company_id: str | None = None,
+        facility_type: str | None = None,
+        parent_hub_id: str | None = None,
+    ) -> list[WarehouseBase]:
+        return self.db.list_facilities(
+            company_id=company_id,
+            facility_type=facility_type,
+            parent_hub_id=parent_hub_id,
+        )
+
+    def create_warehouse(self, item: WarehouseCreate) -> WarehouseBase:
+        prefix = "store" if item.facility_type == "store" else "wh"
+        slug = item.city.lower().strip().replace(" ", "_") or "loc"
+        wid = (item.id or "").strip() or f"{prefix}_{slug}_{uuid.uuid4().hex[:4]}"
+        wh = WarehouseBase(
+            id=wid,
+            company_id=item.company_id,
+            name=item.name,
+            facility_type=item.facility_type,
+            parent_hub_id=item.parent_hub_id,
+            city=item.city,
+            state=item.state,
+            country=item.country or "India",
+            latitude=item.latitude,
+            longitude=item.longitude,
+            capacity_sqft=item.capacity_sqft,
+            current_utilization_pct=item.current_utilization_pct,
+            manager=item.manager,
+            status=item.status,
+            needs_review=False,
+        )
+        created = self.db.create_facility(wh)
+        self.refresh_cache()
+        return created
+
+    def update_warehouse(self, warehouse_id: str, item: WarehouseUpdate) -> WarehouseBase:
+        updates = item.model_dump(exclude_unset=True)
+        updated = self.db.update_facility(warehouse_id, updates)
+        self.refresh_cache()
+        return updated
+
+    def delete_warehouse(self, warehouse_id: str, force: bool = False) -> dict[str, int]:
+        result = self.db.delete_facility(warehouse_id, force=force)
+        self.refresh_cache()
+        return result
+
+    # ---------- Products ----------
+    def list_products(
+        self,
+        warehouse_id: str | None = None,
+        category: str | None = None,
+        search: str | None = None,
+    ) -> list[ProductBase]:
+        items = list(self.warehouses and self.products.values())
+        if warehouse_id and warehouse_id != "all":
+            items = [p for p in items if p.warehouse_id == warehouse_id]
+        if category and category != "all":
+            items = [p for p in items if p.category.lower() == category.lower()]
+        if search:
+            s = search.lower()
+            items = [
+                p for p in items
+                if s in p.name.lower() or s in p.sku.lower() or s in p.brand.lower()
+            ]
+        return items
+
+    def create_product(self, item: ProductCreate) -> ProductBase:
+        pid = (item.id or "").strip() or f"prod_{uuid.uuid4().hex[:8]}"
+        prod = ProductBase(
+            id=pid,
+            company_id=item.company_id,
+            warehouse_id=item.warehouse_id,
+            name=item.name,
+            category=item.category,
+            brand=item.brand,
+            sku=item.sku,
+            description=item.description,
+            unit_price=item.unit_price,
+            cost_price=item.cost_price,
+            supplier=item.supplier,
+            current_inventory=item.current_inventory,
+            minimum_stock=item.minimum_stock,
+            maximum_stock=item.maximum_stock,
+            lead_time_days=item.lead_time_days,
+            demand_trend="stable",
+            predicted_demand_7d=int(item.current_inventory * 0.25),
+        )
+        created = self.db.create_product(prod)
+        self.refresh_cache()
+        return created
+
+    def update_product(self, product_id: str, item: ProductCreate) -> ProductBase:
+        existing = self.products.get(product_id)
+        if not existing:
+            raise NotFoundError(f"Product '{product_id}' not found.")
+        updated_prod = ProductBase(
+            id=product_id,
+            company_id=item.company_id or existing.company_id,
+            warehouse_id=item.warehouse_id or existing.warehouse_id,
+            name=item.name,
+            category=item.category,
+            brand=item.brand,
+            sku=item.sku,
+            description=item.description if item.description is not None else existing.description,
+            unit_price=item.unit_price,
+            cost_price=item.cost_price,
+            supplier=item.supplier,
+            current_inventory=item.current_inventory,
+            minimum_stock=item.minimum_stock,
+            maximum_stock=item.maximum_stock,
+            lead_time_days=item.lead_time_days,
+            demand_trend=existing.demand_trend,
+            predicted_demand_7d=existing.predicted_demand_7d,
+        )
+        saved = self.db.update_product(product_id, updated_prod)
+        self.refresh_cache()
+        return saved
+
+    def delete_product(self, product_id: str) -> None:
+        self.db.delete_product(product_id)
+        self.refresh_cache()
+
+    # ---------- Supply Routes & Network ----------
+    def list_routes(self) -> list[SupplyRouteBase]:
+        return self.db.list_routes()
+
+    def create_route(self, item: SupplyRouteCreate) -> SupplyRouteBase:
+        rid = (item.route_id or "").strip() or f"rt_{item.source_id}_{item.target_id}_{uuid.uuid4().hex[:4]}"
+        route = SupplyRouteBase(
+            route_id=rid,
+            source_id=item.source_id,
+            target_id=item.target_id,
+            lead_time_days=item.lead_time_days,
+            status=item.status,
+        )
+        created = self.db.create_route(route)
+        self.refresh_cache()
+        return created
+
+    def update_route(self, route_id: str, item: SupplyRouteUpdate) -> SupplyRouteBase:
+        updates = item.model_dump(exclude_unset=True)
+        updated = self.db.update_route(route_id, updates)
+        self.refresh_cache()
+        return updated
+
+    def delete_route(self, route_id: str) -> None:
+        self.db.delete_route(route_id)
+        self.refresh_cache()
+
+    def get_network(self, company_id: str | None = None) -> NetworkResponse:
+        facilities = self.list_warehouses(company_id=company_id)
+        fac_ids = {f.id for f in facilities}
+        routes = [r for r in self.list_routes() if r.source_id in fac_ids and r.target_id in fac_ids]
+
+        # Aggregate inventory and lead time per facility from products
+        inv_by_fac: dict[str, int] = {}
+        lt_by_fac: dict[str, list[int]] = {}
+        for prod in self.products.values():
+            if prod.warehouse_id in fac_ids:
+                inv_by_fac[prod.warehouse_id] = inv_by_fac.get(prod.warehouse_id, 0) + prod.current_inventory
+                lt_by_fac.setdefault(prod.warehouse_id, []).append(prod.lead_time_days)
+
+        # Aggregate weekly throughput from recent 7 days in sales_df
+        weekly_units: dict[str, int] = {}
+        if not self.sales_df.empty:
+            df = self.sales_df
+            max_date = pd.to_datetime(df["date"], errors="coerce").max()
+            if pd.notna(max_date):
+                cutoff = (max_date - pd.Timedelta(days=6)).strftime("%Y-%m-%d")
+                recent = df[df["date"] >= cutoff]
+                grouped = recent.groupby("warehouse_id")["units_sold"].sum()
+                weekly_units = {str(k): int(v) for k, v in grouped.items()}
+
+        delayed_targets = {r.target_id for r in routes if r.status == "delayed"}
+        delayed_sources = {r.source_id for r in routes if r.status == "delayed"}
+        route_lt_by_target: dict[str, list[int]] = {}
+        for r in routes:
+            route_lt_by_target.setdefault(r.target_id, []).append(r.lead_time_days)
+
+        nodes: list[NetworkNode] = []
+        for fac in facilities:
+            lt_samples = route_lt_by_target.get(fac.id) or lt_by_fac.get(fac.id) or [2]
+            avg_lt = max(1, int(round(sum(lt_samples) / len(lt_samples))))
+            wk = weekly_units.get(fac.id, 0)
+
+            if fac.status in ("critical", "offline", "inactive"):
+                node_status = "critical"
+            elif fac.id in delayed_targets or fac.id in delayed_sources or fac.current_utilization_pct >= 90.0:
+                node_status = "congested"
+            else:
+                node_status = "optimal"
+
+            nodes.append(
+                NetworkNode(
+                    id=fac.id,
+                    name=fac.name,
+                    facility_type=fac.facility_type,
+                    parent_hub_id=fac.parent_hub_id,
+                    city=fac.city,
+                    state=fac.state,
+                    latitude=fac.latitude,
+                    longitude=fac.longitude,
+                    capacity_sqft=fac.capacity_sqft,
+                    utilization_pct=fac.current_utilization_pct,
+                    throughput=f"{wk:,} units/wk",
+                    status=node_status,
+                    lead_time_days=avg_lt,
+                    inventory_units=inv_by_fac.get(fac.id, 0),
+                    needs_review=fac.needs_review,
+                )
+            )
+
+        connections = [
+            NetworkConnection(
+                route_id=r.route_id,
+                source_id=r.source_id,
+                target_id=r.target_id,
+                lead_time_days=r.lead_time_days,
+                status=r.status,
+            )
+            for r in routes
         ]
-        for wid, wname, city, state, cap, util, mgr in wh_data:
-            self.warehouses[wid] = WarehouseBase(
-                id=wid,
-                company_id=company.id,
-                name=wname,
-                city=city,
-                state=state,
-                country="India",
-                capacity_sqft=cap,
-                current_utilization_pct=util,
-                manager=mgr,
-                status="operational"
-            )
+        return NetworkResponse(nodes=nodes, connections=connections)
 
-        # 3. Product Catalog
-        product_templates = [
-            # Electronics
-            ("prod_laptop_pro", "UltraBook Pro 15-inch Laptop", "Electronics", "NexTech", "SKU-EL-1001", 64999.0, 52000.0, "Foxconn India", 145, 30, 300, 7),
-            ("prod_headphones_nc", "Acoustic ANC Wireless Headphones", "Electronics", "SoundWave", "SKU-EL-1002", 4999.0, 3100.0, "Shenzhen Audio Ltd", 380, 50, 800, 5),
-            ("prod_smartwatch", "FitPulse Health Smartwatch V3", "Electronics", "PulseGear", "SKU-EL-1003", 2999.0, 1800.0, "NexTech Corp", 420, 60, 1000, 4),
-            ("prod_usb_dock", "10-in-1 USB-C Thunderbolt Hub", "Electronics", "PowerLink", "SKU-EL-1004", 3499.0, 2100.0, "Shenzhen Tech", 210, 40, 500, 5),
-            # FMCG & Groceries
-            ("prod_organic_tea", "Assam Gold CTC Tea 1kg", "FMCG", "EstateLeaf", "SKU-FM-2001", 450.0, 310.0, "Assam Tea Planters", 850, 150, 2000, 3),
-            ("prod_olive_oil", "Extra Virgin Olive Oil 1L", "FMCG", "Mediterranea", "SKU-FM-2002", 899.0, 620.0, "Global Imports", 310, 80, 700, 6),
-            ("prod_almonds", "California Jumbo Almonds 500g", "FMCG", "NutriHarvest", "SKU-FM-2003", 550.0, 380.0, "AgroCorp Direct", 620, 100, 1500, 4),
-            # Apparel & Footwear
-            ("prod_running_shoes", "AirStride Velocity Running Shoes", "Apparel", "StrideFit", "SKU-AP-3001", 3299.0, 1950.0, "Metro Footwear Ltd", 190, 45, 450, 8),
-            ("prod_cotton_tee", "Supima Cotton Crewneck Tee Pack", "Apparel", "UrbanBasics", "SKU-AP-3002", 1199.0, 650.0, "Tirupur Textiles", 740, 120, 1800, 4),
-            ("prod_denim_jacket", "Classic Vintage Denim Jacket", "Apparel", "UrbanBasics", "SKU-AP-3003", 2799.0, 1600.0, "Tirupur Textiles", 130, 25, 300, 7),
-            # Home & Kitchen
-            ("prod_air_fryer", "Digital Rapid-Air Fryer 4.5L", "Home & Kitchen", "CookMaster", "SKU-HK-4001", 5499.0, 3600.0, "Bajaj Appliances Ltd", 95, 35, 250, 9),
-            ("prod_water_purifier", "RO+UV Mineral Water Purifier", "Home & Kitchen", "PureAqua", "SKU-HK-4002", 12499.0, 8900.0, "AquaTech Industries", 65, 20, 150, 10),
-            ("prod_cast_iron", "Pre-seasoned Cast Iron Skillet 28cm", "Home & Kitchen", "CookMaster", "SKU-HK-4003", 1499.0, 920.0, "Coimbatore Castings", 280, 50, 600, 5),
-            # Industrial & Storage
-            ("prod_storage_tote", "Heavy-Duty Stackable Crates 60L", "Industrial", "DuraPack", "SKU-IN-5001", 850.0, 480.0, "Supreme Plastics Ltd", 490, 100, 1200, 4),
-            ("prod_thermal_labels", "Barcode Shipping Labels 4x6 1000ct", "Industrial", "PrintPro", "SKU-IN-5002", 699.0, 410.0, "Papercraft India", 820, 150, 2500, 3),
+    # ---------- Dataset Ingestion & Preview ----------
+    def validate_dataset(self, df: pd.DataFrame):
+        return validate_sales_dataframe(df)
+
+    def get_short_history_combos(self, min_obs: int = MIN_FORECAST_OBSERVATIONS) -> list[ShortHistoryCombo]:
+        counts = self.db.get_history_counts()
+        return [
+            ShortHistoryCombo(
+                warehouse_id=row["warehouse_id"],
+                product_id=row["product_id"],
+                observations=int(row["observations"]),
+                required_min=min_obs,
+            )
+            for row in counts
+            if int(row["observations"]) < min_obs
         ]
 
-        np.random.seed(42)
-        wh_keys = list(self.warehouses.keys())
+    def ingest_sales_dataframe(
+        self,
+        df: pd.DataFrame,
+        name: str,
+        filename: str,
+        company_id: str = "comp_abc",
+        warehouse_id: str = "all",
+        source_type: str = "User CSV Upload",
+        mode: Literal["append", "replace"] = "append",
+        auto_create_facilities: bool = True,
+    ) -> DatasetUploadResponse:
+        rows_received = int(len(df))
+        validation = self.validate_dataset(df)
 
-        for p_idx, p in enumerate(product_templates):
-            pid, pname, pcat, pbrand, psku, pprice, pcost, psupp, pstock, pmin, pmax, plead = p
-            assigned_wh = wh_keys[p_idx % len(wh_keys)]
-            self.products[pid] = ProductBase(
-                id=pid,
-                company_id=company.id,
-                warehouse_id=assigned_wh,
-                name=pname,
-                category=pcat,
-                brand=pbrand,
-                sku=psku,
-                description=f"High-quality commercial grade {pname} supplied through {assigned_wh}.",
-                unit_price=pprice,
-                cost_price=pcost,
-                supplier=psupp,
-                current_inventory=pstock,
-                minimum_stock=pmin,
-                maximum_stock=pmax,
-                lead_time_days=plead,
-                demand_trend="up" if p_idx % 2 == 0 else "stable",
-                predicted_demand_7d=int(pstock * 0.35 + np.random.randint(10, 40))
+        if validation.missing_columns:
+            raise ValidationError(
+                f"Missing mandatory column(s): {', '.join(validation.missing_columns)}. "
+                "Required columns: date, product_id, units_sold."
             )
 
-        # 4. Generate 2+ Years of Realistic Historical Daily Sales Records
-        self._generate_historical_sales(company.id)
+        work = df.copy()
+        applied_defaults: list[str] = []
+        default_wh = warehouse_id if warehouse_id and warehouse_id != "all" else "wh_nagpur"
 
-        # 5. Add initial benchmark dataset to records
-        self.datasets.append(DatasetItem(
-            id="ds_abc_2024_2026",
-            name="ABC Retail Historical Demand 2024-2026",
-            filename="abc_historical_daily_sales.csv",
-            company_id=company.id,
-            warehouse_id="all",
-            source_type="Public Benchmark / Demo CSV",
-            rows_count=len(self.sales_df),
-            columns_count=len(self.sales_df.columns),
-            quality_score=98.6,
-            status="ready",
-            uploaded_at="2026-01-15 09:30:00",
-            last_updated="2026-11-20 18:00:00",
-            validation_report=DatasetValidationReport(
-                total_rows=len(self.sales_df),
-                total_columns=len(self.sales_df.columns),
-                valid_rows=len(self.sales_df),
-                invalid_rows=0,
-                missing_values_count=0,
-                duplicate_rows_count=0,
-                outliers_detected=12,
-                columns_detected=list(self.sales_df.columns),
-                missing_columns=[],
-                quality_score=98.6,
-                issues=["12 high-demand promotional outlier points verified as festival sales."]
+        if "company_id" not in work.columns or work["company_id"].isna().all():
+            work["company_id"] = company_id
+            applied_defaults.append(f"company_id='{company_id}'")
+        else:
+            missing_comp = work["company_id"].isna() | (work["company_id"].astype(str).str.strip() == "")
+            if missing_comp.any():
+                work.loc[missing_comp, "company_id"] = company_id
+                applied_defaults.append(f"company_id='{company_id}' (blank cells)")
+
+        if "warehouse_id" not in work.columns or work["warehouse_id"].isna().all():
+            work["warehouse_id"] = default_wh
+            applied_defaults.append(f"warehouse_id='{default_wh}'")
+        else:
+            missing_wh = work["warehouse_id"].isna() | (work["warehouse_id"].astype(str).str.strip() == "")
+            if missing_wh.any():
+                work.loc[missing_wh, "warehouse_id"] = default_wh
+                applied_defaults.append(f"warehouse_id='{default_wh}' (blank cells)")
+
+        optional_defaults_spec = [
+            ("category", "Uncategorized"),
+            ("unit_price", 0.0),
+            ("discount", 0.0),
+            ("promotion", False),
+            ("inventory_level", 0),
+            ("lead_time", 5),
+        ]
+        for col, default_val in optional_defaults_spec:
+            if col not in work.columns:
+                work[col] = default_val
+                applied_defaults.append(f"{col}={default_val!r}")
+
+        if "product_name" not in work.columns:
+            applied_defaults.append("product_name (derived from catalog or product_id)")
+        if "holiday" not in work.columns:
+            applied_defaults.append("holiday (derived from date calendar)")
+
+        # Row-by-row validity filtering & rejection tracking
+        parsed_dates = pd.to_datetime(work["date"], errors="coerce")
+        numeric_sales = pd.to_numeric(work["units_sold"], errors="coerce")
+
+        valid_records: list[dict[str, Any]] = []
+        rejection_reasons: list[str] = []
+        rows_rejected = 0
+
+        for idx, row in work.iterrows():
+            dt = parsed_dates.loc[idx]
+            pid = str(row.get("product_id", "") or "").strip()
+            units = numeric_sales.loc[idx]
+
+            reasons = []
+            if pd.isna(dt):
+                reasons.append("invalid date")
+            if not pid or pid.lower() == "nan":
+                reasons.append("missing product_id")
+            if pd.isna(units) or float(units) < 0:
+                reasons.append("invalid or negative units_sold")
+
+            if reasons:
+                rows_rejected += 1
+                if len(rejection_reasons) < 25:
+                    rejection_reasons.append(f"Row {idx + 1}: {', '.join(reasons)}")
+                continue
+
+            comp_val = str(row.get("company_id", company_id) or company_id).strip()
+            wh_val = str(row.get("warehouse_id", default_wh) or default_wh).strip()
+            prod = self.products.get(pid)
+
+            prod_name = str(row.get("product_name", "") or "").strip()
+            if not prod_name or prod_name.lower() == "nan":
+                prod_name = prod.name if prod else f"Product {pid}"
+
+            cat_val = str(row.get("category", "") or "").strip()
+            if not cat_val or cat_val.lower() in ("nan", "uncategorized") and prod:
+                cat_val = prod.category if prod else "Uncategorized"
+            elif not cat_val or cat_val.lower() == "nan":
+                cat_val = "Uncategorized"
+
+            raw_price = pd.to_numeric(row.get("unit_price"), errors="coerce")
+            unit_price = (
+                float(raw_price)
+                if pd.notna(raw_price) and float(raw_price) >= 0
+                else (prod.unit_price if prod else 0.0)
             )
-        ))
+            if pd.isna(raw_price) and prod and "unit_price" not in applied_defaults:
+                applied_defaults.append("unit_price (from product catalog)")
 
-    def _generate_historical_sales(self, company_id: str):
-        # 730 days (2 full years up to Nov 2026)
-        end_date = datetime(2026, 11, 24)
-        start_date = end_date - timedelta(days=730)
-        date_range = pd.date_range(start=start_date, end=end_date, freq='D')
+            raw_disc = pd.to_numeric(row.get("discount"), errors="coerce")
+            discount = float(raw_disc) if pd.notna(raw_disc) and 0.0 <= float(raw_disc) <= 1.0 else 0.0
 
-        records = []
-        np.random.seed(42)
+            raw_promo = row.get("promotion", False)
+            if isinstance(raw_promo, str):
+                promo = raw_promo.strip().lower() in ("1", "true", "yes", "y")
+            elif pd.isna(raw_promo):
+                promo = False
+            else:
+                promo = bool(raw_promo)
 
-        for prod_id, prod in self.products.items():
-            base_demand = np.random.uniform(15, 60)
-            wh_id = prod.warehouse_id
+            raw_inv = pd.to_numeric(row.get("inventory_level"), errors="coerce")
+            inv_level = int(raw_inv) if pd.notna(raw_inv) and float(raw_inv) >= 0 else (prod.current_inventory if prod else 0)
 
-            for d in date_range:
-                # Seasonality components:
-                # 1. Day of week (Weekend boost: Saturday & Sunday +30%)
-                dow = d.weekday()
-                dow_factor = 1.35 if dow in (4, 5, 6) else 0.95
+            raw_lt = pd.to_numeric(row.get("lead_time"), errors="coerce")
+            lead_time = int(raw_lt) if pd.notna(raw_lt) and float(raw_lt) >= 1 else (prod.lead_time_days if prod else 5)
 
-                # 2. Monthly / Festival seasonality (Oct/Nov Diwali spike in India, Dec year-end)
-                month = d.month
-                month_factor = 1.0
-                if month in (10, 11): # Festive season in India
-                    month_factor = 1.45
-                elif month in (12, 1): # Year end & new year
-                    month_factor = 1.25
-                elif month in (6, 7): # Mid-year sale
-                    month_factor = 1.15
+            raw_hol = row.get("holiday", None)
+            if raw_hol is None or (isinstance(raw_hol, float) and pd.isna(raw_hol)):
+                holiday = bool(is_indian_holiday(dt.to_pydatetime()))
+            elif isinstance(raw_hol, str):
+                holiday = raw_hol.strip().lower() in ("1", "true", "yes", "y")
+            else:
+                holiday = bool(raw_hol)
 
-                # 3. Random promotions (8% probability)
-                is_promo = np.random.rand() < 0.08
-                promo_boost = 1.6 if is_promo else 1.0
+            units_int = int(round(float(units)))
+            raw_rev = pd.to_numeric(row.get("revenue"), errors="coerce")
+            revenue = (
+                round(float(raw_rev), 2)
+                if pd.notna(raw_rev) and float(raw_rev) >= 0
+                else round(units_int * unit_price * (1.0 - discount), 2)
+            )
+            supplier_id = str(row.get("supplier_id", "") or "").strip() or (prod.supplier if prod else "")
 
-                # 4. Holiday effect from shared calendar
-                is_holiday = bool(is_indian_holiday(d))
-                holiday_boost = 1.4 if is_holiday else 1.0
-
-                # 5. Stochastic noise
-                noise = np.random.normal(0, base_demand * 0.15)
-                demand = (base_demand * dow_factor * month_factor * promo_boost * holiday_boost) + noise
-                units_sold = max(0, int(round(demand)))
-
-                # Inventory calculation tracking
-                inv_level = max(prod.minimum_stock, prod.current_inventory + np.random.randint(-15, 20))
-
-                records.append({
-                    "date": d.strftime("%Y-%m-%d"),
-                    "company_id": company_id,
-                    "warehouse_id": wh_id,
-                    "product_id": prod_id,
-                    "product_name": prod.name,
-                    "category": prod.category,
-                    "units_sold": units_sold,
-                    "unit_price": prod.unit_price,
-                    "discount": 0.15 if is_promo else 0.0,
-                    "promotion": is_promo,
+            valid_records.append(
+                {
+                    "date": dt.strftime("%Y-%m-%d"),
+                    "company_id": comp_val,
+                    "warehouse_id": wh_val,
+                    "product_id": pid,
+                    "product_name": prod_name,
+                    "category": cat_val,
+                    "units_sold": units_int,
+                    "unit_price": unit_price,
+                    "discount": discount,
+                    "promotion": promo,
                     "inventory_level": inv_level,
-                    "supplier_id": prod.supplier,
-                    "lead_time": prod.lead_time_days,
-                    "holiday": is_holiday,
-                    "day_of_week": dow,
-                    "revenue": round(units_sold * prod.unit_price * (0.85 if is_promo else 1.0), 2)
-                })
+                    "supplier_id": supplier_id,
+                    "lead_time": lead_time,
+                    "holiday": holiday,
+                    "day_of_week": int(dt.weekday()),
+                    "revenue": revenue,
+                }
+            )
 
-        self.sales_df = pd.DataFrame(records)
-        # Save snapshot to disk
-        csv_path = os.path.join(DATA_DIR, "abc_historical_daily_sales.csv")
-        self.sales_df.to_csv(csv_path, index=False)
+        # Ensure companies exist and handle unknown warehouse_ids
+        warnings: list[str] = []
+        auto_created_facilities: list[str] = []
+        unknown_warehouses: list[str] = []
 
-    def validate_dataset(self, df: pd.DataFrame) -> DatasetValidationReport:
-        total_rows = len(df)
-        total_cols = len(df.columns)
-        required_cols = ["date", "product_id", "units_sold"]
-        expected_cols = [
-            "date", "company_id", "warehouse_id", "product_id", "product_name",
-            "category", "units_sold", "unit_price", "discount", "promotion",
-            "inventory_level", "supplier_id", "lead_time", "holiday", "day_of_week"
-        ]
+        seen_whs = sorted({r["warehouse_id"] for r in valid_records})
+        for wh_id in seen_whs:
+            if wh_id not in self.warehouses:
+                if auto_create_facilities:
+                    sample_comp = next(
+                        (r["company_id"] for r in valid_records if r["warehouse_id"] == wh_id),
+                        company_id,
+                    )
+                    self.db.create_facility(
+                        WarehouseBase(
+                            id=wh_id,
+                            company_id=sample_comp,
+                            name=f"Auto-Discovered Facility ({wh_id})",
+                            facility_type="warehouse",
+                            parent_hub_id=None,
+                            city="Pending Review",
+                            state="Pending Review",
+                            country="India",
+                            capacity_sqft=50000,
+                            current_utilization_pct=0.0,
+                            manager="Unassigned",
+                            status="operational",
+                            needs_review=True,
+                        ),
+                        allow_upsert=True,
+                    )
+                    auto_created_facilities.append(wh_id)
+                else:
+                    unknown_warehouses.append(wh_id)
 
-        missing_cols = [col for col in required_cols if col not in df.columns]
-        detected_cols = list(df.columns)
+        if auto_created_facilities:
+            warnings.append(
+                f"Auto-created {len(auto_created_facilities)} unknown facility(ies) flagged for review: "
+                + ", ".join(auto_created_facilities)
+            )
+        if unknown_warehouses:
+            warnings.append(
+                f"Found {len(unknown_warehouses)} unknown warehouse_id(s) not registered as facilities: "
+                + ", ".join(unknown_warehouses)
+            )
 
-        missing_val_count = int(df.isnull().sum().sum())
-        duplicate_rows = int(df.duplicated().sum())
+        for comp_val in sorted({r["company_id"] for r in valid_records}):
+            self.db.ensure_company(comp_val)
 
-        issues = []
-        invalid_rows = 0
-
-        if missing_cols:
-            issues.append(f"Missing mandatory columns: {', '.join(missing_cols)}")
-            invalid_rows += total_rows
-
-        if "units_sold" in df.columns:
-            neg_sales = (pd.to_numeric(df["units_sold"], errors="coerce") < 0).sum()
-            if neg_sales > 0:
-                issues.append(f"Detected {neg_sales} negative sales values.")
-                invalid_rows += int(neg_sales)
-
-        if "date" in df.columns:
-            invalid_dates = pd.to_datetime(df["date"], errors="coerce").isna().sum()
-            if invalid_dates > 0:
-                issues.append(f"Detected {invalid_dates} invalid date records.")
-                invalid_rows += int(invalid_dates)
-
-        # Outlier detection using IQR
-        outliers = 0
-        if "units_sold" in df.columns:
-            numeric_sales = pd.to_numeric(df["units_sold"], errors="coerce").dropna()
-            if len(numeric_sales) > 10:
-                q25, q75 = numeric_sales.quantile(0.25), numeric_sales.quantile(0.75)
-                iqr = q75 - q25
-                upper_bound = q75 + (3 * iqr)
-                outliers = int((numeric_sales > upper_bound).sum())
-                if outliers > 0:
-                    issues.append(f"Identified {outliers} statistical demand spike outliers.")
-
-        valid_rows = max(0, total_rows - invalid_rows)
-        quality_score = 100.0
-        if total_rows > 0:
-            quality_score = max(0.0, round(((valid_rows - (missing_val_count * 0.5) - (duplicate_rows * 0.5)) / total_rows) * 100, 1))
-
-        return DatasetValidationReport(
-            total_rows=total_rows,
-            total_columns=total_cols,
-            valid_rows=valid_rows,
-            invalid_rows=invalid_rows,
-            missing_values_count=missing_val_count,
-            duplicate_rows_count=duplicate_rows,
-            outliers_detected=outliers,
-            columns_detected=detected_cols,
-            missing_columns=missing_cols,
-            quality_score=quality_score,
-            issues=issues
+        inserted, updated = self.db.upsert_sales_records(
+            valid_records,
+            mode=mode,
+            replace_company_id=company_id,
+            replace_warehouse_id=warehouse_id,
         )
+
+        # Save dataset metadata
+        ds_id = f"ds_{uuid.uuid4().hex[:8]}"
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        dataset_entry = DatasetItem(
+            id=ds_id,
+            name=name,
+            filename=filename,
+            company_id=company_id,
+            warehouse_id=warehouse_id,
+            source_type=source_type,
+            rows_count=validation.total_rows,
+            columns_count=validation.total_columns,
+            quality_score=validation.quality_score,
+            status="ready" if rows_rejected == 0 and not warnings else "warning",
+            uploaded_at=now_str,
+            last_updated=now_str,
+            validation_report=validation,
+        )
+        self.db.save_dataset(dataset_entry)
+        self.refresh_cache()
+
+        short_history = self.get_short_history_combos()
+        if short_history:
+            warnings.append(
+                f"{len(short_history)} (warehouse_id, product_id) combination(s) have fewer than "
+                f"{MIN_FORECAST_OBSERVATIONS} daily observations and cannot yet be forecasted individually."
+            )
+
+        summary = DatasetUploadSummary(
+            mode=mode,
+            rows_received=rows_received,
+            rows_inserted=inserted,
+            rows_updated=updated,
+            rows_rejected=rows_rejected,
+            rejection_reasons=rejection_reasons,
+            applied_defaults=applied_defaults,
+            auto_created_facilities=auto_created_facilities,
+            unknown_warehouses=unknown_warehouses,
+            warnings=warnings,
+            short_history_combos=short_history,
+        )
+        return DatasetUploadResponse(
+            success=True,
+            dataset=dataset_entry,
+            validation=validation,
+            summary=summary,
+        )
+
+    def get_dataset_preview(
+        self,
+        dataset_id: str,
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> DatasetPreviewResponse:
+        ds = self.db.get_dataset(dataset_id)
+        if not ds:
+            raise NotFoundError(f"Dataset '{dataset_id}' not found.")
+
+        total, rows = self.db.query_sales_preview(
+            company_id=ds.company_id,
+            warehouse_id=ds.warehouse_id,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        columns = list(rows[0].keys()) if rows else [
+            "date",
+            "company_id",
+            "warehouse_id",
+            "product_id",
+            "product_name",
+            "category",
+            "units_sold",
+            "unit_price",
+            "discount",
+            "promotion",
+            "inventory_level",
+            "lead_time",
+            "holiday",
+            "revenue",
+        ]
+        return DatasetPreviewResponse(
+            dataset_id=dataset_id,
+            total_rows=total,
+            limit=limit,
+            offset=offset,
+            columns=columns,
+            rows=rows,
+        )
+
 
 data_service = DataService()

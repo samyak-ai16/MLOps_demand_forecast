@@ -16,7 +16,7 @@ export default function ForecastPage() {
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [selectedWarehouse, setSelectedWarehouse] = useState("all");
   const [selectedProduct, setSelectedProduct] = useState("all");
-  const [selectedModel, setSelectedModel] = useState("ensemble");
+  const [selectedModel, setSelectedModel] = useState("production");
   const [horizon, setHorizon] = useState(30);
   const [promotionActive, setPromotionActive] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -205,6 +205,7 @@ export default function ForecastPage() {
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="w-full text-xs px-3 py-2 rounded-xl border border-border bg-background focus:ring-2 focus:ring-[#00adb5]"
               >
+                <option value="production">Active Production Model (Registry Champion)</option>
                 <option value="ensemble">NNLS Ensemble (GBM + RF + LightGBM)</option>
                 <option value="lightgbm">LightGBM Regressor</option>
                 <option value="gradient_boosting">Gradient Boosting (scikit-learn)</option>

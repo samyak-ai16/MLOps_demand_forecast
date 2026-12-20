@@ -1,7 +1,7 @@
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # Enums
@@ -46,26 +46,114 @@ class CompanyCreate(BaseModel):
     industry: str | None = "Retail & Distribution"
     currency: str | None = "INR"
 
+FacilityType = Literal["hub", "store", "warehouse"]
+RouteStatus = Literal["active", "inactive", "delayed"]
+
+
 class WarehouseBase(BaseModel):
     id: str
     company_id: str
     name: str
+    facility_type: FacilityType = "warehouse"
+    parent_hub_id: str | None = None
     city: str
     state: str
     country: str = "India"
+    latitude: float | None = None
+    longitude: float | None = None
     capacity_sqft: int
     current_utilization_pct: float
     manager: str
     status: str = "operational"
+    needs_review: bool = False
+
 
 class WarehouseCreate(BaseModel):
-    company_id: str
+    id: str | None = None
+    company_id: str = "comp_abc"
     name: str
+    facility_type: FacilityType = "warehouse"
+    parent_hub_id: str | None = None
     city: str
     state: str
     country: str | None = "India"
-    capacity_sqft: int
+    latitude: float | None = None
+    longitude: float | None = None
+    capacity_sqft: int = 50000
+    current_utilization_pct: float = 45.0
     manager: str
+    status: str = "operational"
+
+
+class WarehouseUpdate(BaseModel):
+    name: str | None = None
+    facility_type: FacilityType | None = None
+    parent_hub_id: str | None = None
+    city: str | None = None
+    state: str | None = None
+    country: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    capacity_sqft: int | None = None
+    current_utilization_pct: float | None = None
+    manager: str | None = None
+    status: str | None = None
+    needs_review: bool | None = None
+
+
+# Supply Routes & Network Topology
+class SupplyRouteBase(BaseModel):
+    route_id: str
+    source_id: str
+    target_id: str
+    lead_time_days: int = Field(default=2, ge=1)
+    status: RouteStatus = "active"
+
+
+class SupplyRouteCreate(BaseModel):
+    route_id: str | None = None
+    source_id: str
+    target_id: str
+    lead_time_days: int = Field(default=2, ge=1)
+    status: RouteStatus = "active"
+
+
+class SupplyRouteUpdate(BaseModel):
+    source_id: str | None = None
+    target_id: str | None = None
+    lead_time_days: int | None = Field(default=None, ge=1)
+    status: RouteStatus | None = None
+
+
+class NetworkNode(BaseModel):
+    id: str
+    name: str
+    facility_type: str
+    parent_hub_id: str | None = None
+    city: str | None = None
+    state: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    capacity_sqft: int = 0
+    utilization_pct: float = 0.0
+    throughput: str
+    status: str
+    lead_time_days: int = 2
+    inventory_units: int = 0
+    needs_review: bool = False
+
+
+class NetworkConnection(BaseModel):
+    route_id: str
+    source_id: str
+    target_id: str
+    lead_time_days: int
+    status: RouteStatus
+
+
+class NetworkResponse(BaseModel):
+    nodes: list[NetworkNode]
+    connections: list[NetworkConnection]
 
 # Product
 class ProductBase(BaseModel):
@@ -88,7 +176,8 @@ class ProductBase(BaseModel):
     predicted_demand_7d: int | None = 0
 
 class ProductCreate(BaseModel):
-    company_id: str
+    id: str | None = None
+    company_id: str = "comp_abc"
     warehouse_id: str
     name: str
     category: str
@@ -129,7 +218,7 @@ class ForecastRequest(BaseModel):
     product_id: str | None = None
     category: str | None = None
     horizon_days: int = 30  # 1 - 365
-    model_name: str | None = "ensemble"  # naive, seasonal_naive, moving_average_7, random_forest, gradient_boosting, lightgbm, ensemble
+    model_name: str | None = "production"  # production, naive, seasonal_naive, moving_average_7, random_forest, gradient_boosting, lightgbm, ensemble
     level: str | None = "aggregate"  # aggregate | category | product
     promotion: int | list[int] | None = 0  # optional future promo schedule (scalar 0/1 or per-day list)
     include_baselines: bool | None = True
@@ -214,6 +303,72 @@ class DatasetItem(BaseModel):
     last_updated: str
     validation_report: DatasetValidationReport | None = None
 
+
+class ShortHistoryCombo(BaseModel):
+    warehouse_id: str
+    product_id: str
+    observations: int
+    required_min: int = 60
+
+
+class DatasetUploadSummary(BaseModel):
+    mode: Literal["append", "replace"]
+    rows_received: int
+    rows_inserted: int
+    rows_updated: int
+    rows_rejected: int
+    rejection_reasons: list[str]
+    applied_defaults: list[str]
+    auto_created_facilities: list[str]
+    unknown_warehouses: list[str]
+    warnings: list[str]
+    short_history_combos: list[ShortHistoryCombo]
+
+
+class DatasetUploadResponse(BaseModel):
+    success: bool
+    dataset: DatasetItem
+    validation: DatasetValidationReport
+    summary: DatasetUploadSummary
+
+
+class DatasetPreviewResponse(BaseModel):
+    dataset_id: str
+    total_rows: int
+    limit: int
+    offset: int
+    columns: list[str]
+    rows: list[dict[str, Any]]
+
+
+class ConnectorInfo(BaseModel):
+    connector_type: str
+    name: str
+    configured: bool
+    description: str
+
+
+class ConnectorSyncRequest(BaseModel):
+    connector_type: Literal["csv_folder", "sql", "shopify", "sap", "netsuite", "square"] = "csv_folder"
+    since: str | None = None
+    mode: Literal["append", "replace"] = "append"
+    auto_create_facilities: bool = True
+    dsn: str | None = None
+    folder_path: str | None = None
+
+
+class ConnectorSyncResponse(BaseModel):
+    success: bool
+    connector_type: str
+    facilities_upserted: int
+    sales_received: int
+    sales_inserted: int
+    sales_updated: int
+    sales_rejected: int
+    warnings: list[str]
+    short_history_combos: list[ShortHistoryCombo]
+    synced_at: str
+
 # MLOps & Experiment Tracking
 class Hyperparameters(BaseModel):
     n_estimators: int | None = 100
@@ -268,6 +423,11 @@ class PipelineRun(BaseModel):
     duration_sec: float
     stages: list[PipelineStageLog]
     triggered_by: str # manual, scheduled, drift_threshold
+
+class PipelineRunRequest(BaseModel):
+    pipeline_name: str | None = "Production-Demand-Retraining-Pipeline"
+    enable_tuning: bool = False
+    n_tuning_trials: int = 8
 
 # Model Monitoring & Drift
 class FeatureDriftMetric(BaseModel):

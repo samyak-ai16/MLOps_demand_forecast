@@ -124,11 +124,40 @@ The frontend will be accessible at: `http://localhost:5173`
 # In a separate terminal, install backend requirements
 pip install -r backend/requirements.txt
 
-# Run the FastAPI server
+# Seed or reset the persistent SQLite database (optional; auto-seeds if empty on first boot)
 cd backend
+python -m app.seed --reset
+
+# Run the FastAPI server
 python run.py
 ```
 The FastAPI documentation (Swagger UI) will be accessible at: `http://localhost:8000/docs`
+
+### 4. Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `DATABASE_URL` | `sqlite:///app/data/app.db` | SQLite path/URL for persistent facilities, products, sales, routes, and datasets |
+| `CSV_CONNECTOR_DIR` | `app/data/connector_drop` | Directory read by `CsvFolderConnector` (`facilities.csv` + `sales*.csv`) |
+| `CONNECTOR_SQL_DSN` | *(unset)* | Source SQL DSN for `SqlConnector` |
+| `CONNECTOR_FACILITIES_QUERY` | `SELECT * FROM facilities` | SQL query used by `SqlConnector.fetch_facilities()` |
+| `CONNECTOR_SALES_QUERY` | `SELECT * FROM daily_sales` | SQL query used by `SqlConnector.fetch_sales()` |
+| `CONNECTOR_SYNC_INTERVAL_MIN` | `0` | Optional APScheduler sync interval in minutes (`0` = manual trigger only) |
+| `CONNECTOR_SYNC_TYPE` | `csv_folder` | Connector invoked by periodic sync |
+| `VITE_API_BASE_URL` | `http://localhost:8000` | Backend base URL used by the React frontend |
+
+### 5. Dataset Upload Column Spec (`POST /api/datasets/upload`)
+
+- **Supported formats:** `.csv`, `.xlsx`, `.xls`
+- **Required columns:** `date` (YYYY-MM-DD), `product_id` (non-empty string), `units_sold` (non-negative integer/number)
+- **Optional columns (defaults applied automatically if omitted):** `company_id` (`comp_abc`), `warehouse_id` (selected facility or `wh_nagpur`), `product_name`, `category` (`Uncategorized`), `unit_price` (`0.0` or catalog price), `discount` (`0.0`), `promotion` (`False`), `inventory_level` (`0`), `lead_time` (`5`), `holiday` (derived from calendar), `revenue`
+- **Upsert & History Check:** Records upsert on `(date, company_id, warehouse_id, product_id)` (`mode=append|replace`). Unknown `warehouse_id`s are auto-created with `needs_review=True` when `auto_create_facilities=true`, or returned in `summary.unknown_warehouses`. Any `(warehouse_id, product_id)` pair with fewer than 60 daily observations is flagged in `summary.short_history_combos`.
+
+### 6. Adding a New Data Connector
+1. Subclass `DataConnector` in `backend/app/services/connectors.py` and implement `is_configured()`, `fetch_facilities()`, and `fetch_sales(since=None)`.
+2. Register the connector in `list_connectors()` and `build_connector()`.
+3. Read credentials from environment variables only (never hardcode secrets).
+4. Trigger via `POST /api/connectors/sync` or the Data Management UI.
 
 ---
 

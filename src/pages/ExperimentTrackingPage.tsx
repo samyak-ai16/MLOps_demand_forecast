@@ -107,9 +107,8 @@ export default function ExperimentTrackingPage() {
                     <tr
                       key={exp.run_id}
                       onClick={() => setSelectedRun(exp)}
-                      className={`cursor-pointer transition-colors ${
-                        isSelected ? "bg-[#00adb5]/10" : "hover:bg-muted/30"
-                      }`}
+                      className={`cursor-pointer transition-colors ${isSelected ? "bg-[#00adb5]/10" : "hover:bg-muted/30"
+                        }`}
                     >
                       <td className="p-3.5">
                         <div className="flex items-center gap-2">

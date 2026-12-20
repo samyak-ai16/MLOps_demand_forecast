@@ -1,5 +1,6 @@
 """Facade coordinating feature building, chronological evaluation, persisted model lookup, and forecasting."""
 
+import time
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -15,7 +16,6 @@ from .ml_training import (
     ALL_SUPPORTED_MODELS,
     TrainedForecastArtifact,
     recursive_forecast,
-    train_and_evaluate_model,
 )
 
 
@@ -88,14 +88,16 @@ class MLEngine:
         product_id: str | None = None,
         category: str | None = None,
         horizon_days: int = 30,
-        model_name: str = "ensemble",
+        model_name: str | None = "production",
         level: str | None = "aggregate",
         promotion: int | Sequence[int] | None = 0,
         persisted_artifact: TrainedForecastArtifact | None = None,
     ) -> ForecastResponse:
-        if model_name not in ALL_SUPPORTED_MODELS:
+        t0 = time.perf_counter()
+        requested = (model_name or "production").strip().lower()
+        if requested not in ("production", "auto") and requested not in ALL_SUPPORTED_MODELS:
             raise ValueError(
-                f"Unsupported model '{model_name}'. Supported models: {', '.join(ALL_SUPPORTED_MODELS)}"
+                f"Unsupported model '{model_name}'. Supported models: production, {', '.join(ALL_SUPPORTED_MODELS)}"
             )
 
         daily_series, scope_key, effective_level = self._filter_sales(
@@ -106,23 +108,17 @@ class MLEngine:
             level=level,
         )
 
-        featured_df = build_training_features(daily_series, target_col="units_sold", drop_warmup=True)
-        cache_key = f"{scope_key}:{model_name}"
+        from .mlops_service import mlops_service
 
-        artifact: TrainedForecastArtifact | None = None
-        if persisted_artifact is not None and persisted_artifact.scope_key == scope_key and persisted_artifact.model_key == model_name:
+        if persisted_artifact is not None:
             artifact = persisted_artifact
-        elif cache_key in self.models_cache:
-            artifact = self.models_cache[cache_key]
         else:
-            artifact = train_and_evaluate_model(
-                featured_df=featured_df,
-                model_key=model_name,
+            artifact = mlops_service.get_serving_artifact(
+                requested_model=requested,
                 scope_key=scope_key,
-                horizon_days=min(horizon_days, 30),
-                enable_tuning=False,
+                daily_series=daily_series,
+                horizon_days=horizon_days,
             )
-            self.models_cache[cache_key] = artifact
 
         future_points = recursive_forecast(
             artifact=artifact,
@@ -144,6 +140,9 @@ class MLEngine:
         prod_name = None
         if product_id and product_id in data_service.products:
             prod_name = data_service.products[product_id].name
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        mlops_service.record_prediction(latency_ms=latency_ms, success=True)
 
         return ForecastResponse(
             forecast_id=f"fc_{int(datetime.now().timestamp())}",

@@ -8,6 +8,11 @@ __pycache__/
 .coverage
 htmlcov/
 *.sqlite3
+*.db
+*.db-journal
+mlruns/
+backend/mlruns/
+backend/app/data/app.db
 .venv
 env/
 venv/
