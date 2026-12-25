@@ -99,6 +99,17 @@ app.add_middleware(
 )
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "DemandFlow AI — Enterprise MLOps & Demand Forecasting Engine",
+        "version": "2.4.0",
+        "status": "running",
+        "health": "/health",
+        "docs": "/docs",
+    }
+
+
 @app.get("/health")
 def health_check():
     return {
